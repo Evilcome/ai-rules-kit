@@ -25,7 +25,7 @@ ai-rules-kit/
 | 主控总管 | AGY 主对话 | Gemini（如 Gemini 4 Neon） | 全流程统筹、前端、验收、提交推送 |
 | 架构 / 文案顾问 | AGY `swarm`（`claude-advisor`） | `claude-opus-5-5-high` / `claude-sonnet-5-5-high` | 只读、零上下文独立盲评 |
 | 后台模块开发 | `codex-worker` | `gpt-6.2-astra` (`xhigh`) | `--sandbox workspace-write`，限定目录 |
-| 推送 CI 前审查 | `codex-review` | `gpt-6.2-sol` (`high`) | `--sandbox read-only`，最多 2 轮，无严重问题即通过 |
+| 推送 CI 前审查 | `codex-review` | `gpt-6.2-sol` (`high`) | `--sandbox read-only`，默认 2 轮、按改动规模最多 5 轮，无严重问题即通过 |
 
 > **额度不足兜底**：无论是内置 Claude 顾问还是 Codex（开发或推送前审查），一旦额度不足或不可用，均不切换其他替补模型，直接回退由主控 Gemini 独立完成并在汇报时一句话说明。
 
@@ -66,4 +66,4 @@ codex login
    观察 Gemini 是否并行拉起 `claude-advisor`（`claude-opus-5-5-high`）独立出方案，并在核实代码后按「一致结论 / 采纳 / 未采纳 / 需拍板」四段汇报。
 2. **验证 Codex 开发与推送 CI 前审查**：
    > 「把 `src/etl/aggregator.py` 的核心聚合算法重写以优化内存占用，接口保持不变，完成后准备推送 CI。」
-   观察 Gemini 是否先定好接口并用 `codex-worker`（`gpt-6.2-astra xhigh`）后台实现、自己跑测试后，在推送前自动调用 `codex-review`（`gpt-6.2-sol high`）只读审查；无严重问题直接放行，有严重问题则修复后再复审第 2 轮（最多两轮）。
+   观察 Gemini 是否先定好接口并用 `codex-worker`（`gpt-6.2-astra xhigh`）后台实现、自己跑测试后，在推送前自动调用 `codex-review`（`gpt-6.2-sol high`）只读审查；无严重问题直接放行，有严重问题则修复后复审（默认最多 2 轮，大改动按规模放宽到最多 5 轮）。
