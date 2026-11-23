@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# codex-review: 推送 CI 前的只读代码审查包装脚本
+# 作用：固定使用 gpt-6.2-sol + high 档位与只读沙盒，按「严重问题 / 建议」标准输出审查结论。
+
+CODEX_REVIEW_MODEL="${CODEX_REVIEW_MODEL:-gpt-6.2-sol}"
+CODEX_REVIEW_EFFORT="${CODEX_REVIEW_EFFORT:-high}"
+
+usage() {
+  cat <<'EOF'
+用法:
+  codex-review [--base <基准分支或提交>] <工作目录> ["<改动背景或重点>"]
+  codex-review --resume <会话ID|last> <工作目录> ["<第2轮复审说明>"]
+
+默认固定档位（可用环境变量覆盖）:
+  CODEX_REVIEW_MODEL   审查模型（默认: gpt-6.2-sol）
+  CODEX_REVIEW_EFFORT  推理强度（默认: high）
+
+说明:
+  - 强制只读沙盒（--sandbox read-only），绝不修改代码。
+  - 推送 CI 前最多审查两轮；无「严重问题」即通过。
+EOF
+}
+
+MODE="review"
+SESSION_ID=""
+BASE_REF=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --base)
+      if [[ $# -lt 2 ]]; then
+        echo "错误: --base 需要提供分支名或提交哈希" >&2
+        usage >&2
+        exit 2
+      fi
+      BASE_REF="$2"
+      shift 2
+      ;;
+    --resume)
+      if [[ $# -lt 2 ]]; then
+        echo "错误: --resume 需要提供会话 ID 或 last" >&2
+        usage >&2
+        exit 2
+      fi
+      MODE="resume"
+      SESSION_ID="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "错误: 不支持的参数 $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  echo "错误: 请提供 <工作目录>" >&2
+  usage >&2
+  exit 2
+fi
+
+RAW_WORKDIR="$1"
+shift
+EXTRA_CONTEXT="${*:-}"
+
+if [[ ! -d "$RAW_WORKDIR" ]]; then
+  echo "错误: 工作目录不存在: $RAW_WORKDIR" >&2
+  exit 2
+fi
+
+if ! command -v codex >/dev/null 2>&1; then
+  echo "错误: 未找到 codex 命令。请先安装 OpenAI Codex CLI（例如: npm i -g @openai/codex）并完成登录。" >&2
+  exit 127
+fi
+
+WORKDIR="$(cd "$RAW_WORKDIR" && pwd)"
+
+if [[ "$MODE" == "resume" ]]; then
+  RESUME_PROMPT="请进行第 2 轮（最终轮）推送 CI 前只读复审：核对上一轮指出的「严重问题」是否已彻底修复、是否引入新的严重问题。"
+  if [[ -n "$EXTRA_CONTEXT" ]]; then
+    RESUME_PROMPT="${RESUME_PROMPT}
+
+补充说明：${EXTRA_CONTEXT}"
+  fi
+  RESUME_PROMPT="${RESUME_PROMPT}
+
+请严格按以下格式用中文输出：
+1. 结论：PASS（无严重问题）或 BLOCK（仍有严重问题）
+2. 严重问题（阻断）：无则写「无」；每条写清 文件:行号、问题本质、触发条件与修复方向
+3. 建议（非阻断）：可选优化项，不阻断通过"
+
+  cd "$WORKDIR"
+  if [[ "$SESSION_ID" == "last" ]]; then
+    exec codex exec resume --last --sandbox read-only "$RESUME_PROMPT"
+  else
+    exec codex exec resume "$SESSION_ID" --sandbox read-only "$RESUME_PROMPT"
+  fi
+fi
+
+DIFF_SCOPE="请自动检查当前分支即将推送到 CI 的全部改动（包括相对上游分支或主分支的未推送提交，以及当前工作区/暂存区变更）。"
+if [[ -n "$BASE_REF" ]]; then
+  DIFF_SCOPE="请检查相对基准 ${BASE_REF} 的全部改动（git diff ${BASE_REF}...HEAD 及工作区变更）。"
+fi
+
+REVIEW_PROMPT="请作为推送 CI 前的只读代码审查员审查本次改动（严禁修改任何文件）。
+
+【审查范围】
+${DIFF_SCOPE}"
+
+if [[ -n "$EXTRA_CONTEXT" ]]; then
+  REVIEW_PROMPT="${REVIEW_PROMPT}
+
+【改动背景与重点】
+${EXTRA_CONTEXT}"
+fi
+
+REVIEW_PROMPT="${REVIEW_PROMPT}
+
+【判定标准】
+- 严重问题（阻断）：正确性缺陷、数据损坏或统计口径错误、安全/权限漏洞、破坏前后端或 API 契约、并发/空值/边界崩溃、漏改同类配置或引用、明显会导致 CI 失败的问题。
+- 建议（非阻断）：代码风格偏好、命名润色、非关键性能优化、可后续改进的重构。严禁把风格偏好升级为严重问题。
+
+【输出格式（中文，简短直接）】
+1. 结论：PASS（无严重问题，可推送 CI）或 BLOCK（存在严重问题，需修复后复审）
+2. 严重问题（阻断）：无则写「无」；有则逐条列明 文件:行号、问题、触发/影响、修复方向
+3. 建议（非阻断）：无则写「无」；有则简要列出"
+
+CMD=(codex exec --cd "$WORKDIR" --sandbox read-only -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" "$REVIEW_PROMPT")
+exec "${CMD[@]}"

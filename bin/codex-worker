@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# codex-worker: 主控 Gemini 调用 Codex 的安全包装脚本
+# 作用：固定推理档位、强制工作目录与沙盒边界，避免直接调用裸 `codex exec`。
+
+# 固定 Codex 开发模型与推理档位（可通过环境变量临时覆盖）
+CODEX_WORKER_MODEL="${CODEX_WORKER_MODEL:-gpt-6.2-astra}"
+CODEX_WORKER_EFFORT="${CODEX_WORKER_EFFORT:-xhigh}"
+
+usage() {
+  cat <<'EOF'
+用法:
+  codex-worker [--readonly] <工作目录> "<完整任务说明>"
+  codex-worker --resume <会话ID|last> <工作目录> "<追加指令>"
+
+默认固定档位（可用环境变量覆盖）:
+  CODEX_WORKER_MODEL   开发模型（默认: gpt-6.2-astra）
+  CODEX_WORKER_EFFORT  推理强度（默认: xhigh）
+EOF
+}
+
+MODE="exec"
+SANDBOX_MODE="workspace-write"
+SESSION_ID=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --readonly)
+      SANDBOX_MODE="read-only"
+      shift
+      ;;
+    --resume)
+      if [[ $# -lt 2 ]]; then
+        echo "错误: --resume 需要提供会话 ID 或 last" >&2
+        usage >&2
+        exit 2
+      fi
+      MODE="resume"
+      SESSION_ID="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "错误: 不支持的参数 $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 2 ]]; then
+  echo "错误: 请提供 <工作目录> 和 <任务说明>" >&2
+  usage >&2
+  exit 2
+fi
+
+if ! command -v codex >/dev/null 2>&1; then
+  echo "错误: 未找到 codex 命令。请先安装 OpenAI Codex CLI（例如: npm i -g @openai/codex）并完成登录。" >&2
+  exit 127
+fi
+
+RAW_WORKDIR="$1"
+shift
+TASK="$*"
+
+if [[ ! -d "$RAW_WORKDIR" ]]; then
+  echo "错误: 工作目录不存在: $RAW_WORKDIR" >&2
+  exit 2
+fi
+
+WORKDIR="$(cd "$RAW_WORKDIR" && pwd)"
+
+if [[ "$MODE" == "resume" ]]; then
+  cd "$WORKDIR"
+  if [[ "$SESSION_ID" == "last" ]]; then
+    exec codex exec resume --last --sandbox "$SANDBOX_MODE" "$TASK"
+  else
+    exec codex exec resume "$SESSION_ID" --sandbox "$SANDBOX_MODE" "$TASK"
+  fi
+fi
+
+WORKER_PROMPT="【临时角色：后台编码工人（由主控 Gemini 委派）】
+本次任务请额外遵守以下工人边界：
+1. 严格按下方接口契约、验收标准与范围实现；不擅自扩展需求，不改动无关文件。
+2. 不安装新的第三方依赖（确有需要请在回报里列明包名、版本和理由交主控处理）；不执行 git push 或修改线上配置。
+3. 完成后仅用中文按以下 4 项精简回报：
+   - 改动文件（路径与职责）
+   - 实现要点（核心逻辑/数据结构/统计口径）
+   - 验证结果（运行的命令与实际结果）
+   - 遗留与假设（未覆盖边界、所做假设或需主控配合事项）
+
+【任务说明】
+${TASK}"
+
+CMD=(codex exec --cd "$WORKDIR" --sandbox "$SANDBOX_MODE" -m "$CODEX_WORKER_MODEL" -c "model_reasoning_effort=$CODEX_WORKER_EFFORT" "$WORKER_PROMPT")
+exec "${CMD[@]}"
