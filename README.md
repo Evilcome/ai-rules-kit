@@ -27,6 +27,8 @@ ai-rules-kit/
 | 后台模块开发 | `codex-worker` | `gpt-6.2-astra` (`xhigh`) | `--sandbox workspace-write`，限定目录 |
 | 推送 CI 前审查 | `codex-review` | `gpt-6.2-sol` (`high`) | `--sandbox read-only`，最多 2 轮，无严重问题即通过 |
 
+> **额度不足兜底**：无论是内置 Claude 顾问还是 Codex（开发或推送前审查），一旦额度不足或不可用，均不切换其他替补模型，直接回退由主控 Gemini 独立完成并在汇报时一句话说明。
+
 ## 快速启用步骤
 
 ### 1. 先审阅并根据个人习惯微调规则
@@ -36,7 +38,7 @@ ai-rules-kit/
 在终端运行：
 
 ```bash
-cd /Users/wayne/.gemini/antigravity/scratch/ai-rules-kit
+cd /Users/wayne/Code/ai-rules-kit
 ./install.sh --dry-run   # 先预览将要创建的软链
 ./install.sh             # 正式安装（已有旧文件会自动备份为 .bak）
 ```
