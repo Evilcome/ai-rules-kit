@@ -105,9 +105,9 @@ if [[ "$MODE" == "resume" ]]; then
 
   cd "$WORKDIR"
   if [[ "$SESSION_ID" == "last" ]]; then
-    exec codex exec resume --last --sandbox read-only "$RESUME_PROMPT"
+    exec codex exec --sandbox read-only resume -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" --last -- "$RESUME_PROMPT"
   else
-    exec codex exec resume "$SESSION_ID" --sandbox read-only "$RESUME_PROMPT"
+    exec codex exec --sandbox read-only resume -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" -- "$SESSION_ID" "$RESUME_PROMPT"
   fi
 fi
 
@@ -139,5 +139,5 @@ REVIEW_PROMPT="${REVIEW_PROMPT}
 2. 严重问题（阻断）：无则写「无」；有则逐条列明 文件:行号、问题、触发/影响、修复方向
 3. 建议（非阻断）：无则写「无」；有则简要列出"
 
-CMD=(codex exec --cd "$WORKDIR" --sandbox read-only -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" "$REVIEW_PROMPT")
+CMD=(codex exec --cd "$WORKDIR" --sandbox read-only -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" -- "$REVIEW_PROMPT")
 exec "${CMD[@]}"
