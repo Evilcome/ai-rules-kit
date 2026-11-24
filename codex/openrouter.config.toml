@@ -1,0 +1,15 @@
+# OpenRouter 兜底 Profile（软链至 ~/.codex/openrouter.config.toml）
+# 用法：codex-worker --openrouter ... 或 codex-review --openrouter ...
+# 注意：本文件不含任何密钥，运行时由包装脚本校验服务端 Credit Limit 后传入 OPENROUTER_API_KEY，
+# 并通过 shell_environment_policy 显式禁止工具子进程继承该密钥。
+
+model_provider = "openrouter"
+
+[model_providers.openrouter]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+env_key = "OPENROUTER_API_KEY"
+wire_api = "responses"
+
+[shell_environment_policy]
+exclude = ["OPENROUTER_API_KEY"]

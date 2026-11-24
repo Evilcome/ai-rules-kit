@@ -17,7 +17,13 @@ description: >-
 - **架构设计 / 大方案盲评 / 复杂数据建模 / 疑难根因复核**：使用 `claude-opus-5-5-high`。
 - **关键页面文案与交互评审 / 中等方案快速二审**：使用 `claude-sonnet-5-5-high`。
 - 小事、普通功能开发、几字微调不触发本 Skill，直接由主控 Gemini 独立完成。
-- **额度不足兜底**：派活前可先查看 `swarm(action="models")` 剩余额度；若内置 Claude 额度耗尽、触发限流或报错，**不切换其他替补模型、不反复重试**，直接跳过盲评由主控 Gemini 独立完成方案或评审，并在最终汇报里用一句话告知用户。
+- **额度不足兜底（三层降级）**：
+  - 派活前可先查看 `swarm(action="models")` 剩余额度；若内置 Claude 额度耗尽、触发限流或报错，**不反复重试**。
+  - **高价值场景**（大方案/架构盲评、高风险重构、复杂数据建模、关键页面交互文案评审）且本机已配置带服务端预算硬顶（Credit Limit）的 OpenRouter 专用 Key 时，自动切换本机 `claude-advisor-openrouter` 包装脚本完成同等只读、零上下文盲评（脚本在调用前自动通过 OpenRouter `/api/v1/key` 核验服务端限额，未设硬顶将直接阻止）：
+    - 模式一：`claude-advisor-openrouter --tier opus <工作目录> "<brief>"`（默认 `anthropic/claude-opus-5.5` + `high`）
+    - 模式二：`claude-advisor-openrouter --tier sonnet <工作目录> "<brief>"`（默认 `anthropic/claude-sonnet-5.5` + `high`）
+  - **常规/中小任务**或未配置专用 Key / OpenRouter 亦不可用时，不切换其他替补模型，直接跳过盲评由主控 Gemini 独立完成。
+  - 无论走 OpenRouter 兜底还是主控独立完成，均在最终汇报里用一句话说明本次实际通道。
 
 ## 模式一：大方案并行盲评（架构 / 重构 / 数据研究方案）
 

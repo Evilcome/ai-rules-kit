@@ -4,21 +4,46 @@ set -euo pipefail
 # codex-review: 推送 CI 前的只读代码审查包装脚本
 # 作用：固定使用 gpt-6.2-sol + high 档位与只读沙盒，按「严重问题 / 建议」标准输出审查结论。
 
+resolve_script_dir() {
+  local src="$1"
+  while [[ -L "$src" ]]; do
+    local dir target
+    dir="$(CDPATH='' cd -P -- "$(dirname "$src")" && pwd -P)"
+    target="$(readlink "$src")"
+    if [[ "$target" == /* ]]; then
+      src="$target"
+    else
+      src="${dir}/${target}"
+    fi
+  done
+  CDPATH='' cd -P -- "$(dirname "$src")" && pwd -P
+}
+
+SCRIPT_DIR="$(resolve_script_dir "$0")"
+# shellcheck source=../lib/openrouter-guard.sh
+source "${SCRIPT_DIR}/../lib/openrouter-guard.sh"
+
 CODEX_REVIEW_MODEL="${CODEX_REVIEW_MODEL:-gpt-6.2-sol}"
+CODEX_REVIEW_OPENROUTER_MODEL="${CODEX_REVIEW_OPENROUTER_MODEL:-openai/gpt-6.2-sol}"
 CODEX_REVIEW_EFFORT="${CODEX_REVIEW_EFFORT:-high}"
+CODEX_OPENROUTER_PROFILE="${CODEX_OPENROUTER_PROFILE:-openrouter}"
 
 usage() {
   cat <<'EOF'
 用法:
-  codex-review [--base <基准分支或提交>] <工作目录> ["<改动背景或重点>"]
-  codex-review --resume <会话ID|last> <工作目录> ["<复审说明>"]
+  codex-review [--openrouter] [--base <基准分支或提交>] <工作目录> ["<改动背景或重点>"]
+  codex-review [--openrouter] --resume <会话ID> <工作目录> ["<复审说明>"]
 
 默认固定档位（可用环境变量覆盖）:
-  CODEX_REVIEW_MODEL   审查模型（默认: gpt-6.2-sol）
-  CODEX_REVIEW_EFFORT  推理强度（默认: high）
+  CODEX_REVIEW_MODEL             原厂审查模型（默认: gpt-6.2-sol）
+  CODEX_REVIEW_OPENROUTER_MODEL  OpenRouter 兜底审查模型（默认: openai/gpt-6.2-sol）
+  CODEX_REVIEW_EFFORT            推理强度（默认: high）
+  CODEX_OPENROUTER_PROFILE       OpenRouter Profile 名（默认: openrouter）
 
 说明:
-  - 强制只读沙盒（--sandbox read-only），绝不修改代码。
+  - 通过 CLI -c 规则强制只读权限（:read-only）并禁止读取密钥文件，绝不修改代码；原厂模式清除 OPENROUTER_API_KEY，OpenRouter 模式通过 openrouter.config.toml 排除工具子进程环境变量。
+  - 传入 --openrouter 时通过 -p openrouter 走 OpenRouter 兜底，默认优先读取 ~/.config/ai-rules-kit/openrouter.key，并在调用前自动校验服务端 Credit Limit。
+  - 复审（--resume）必须提供上一轮审查的明确会话 ID（禁止 last），且通过 Codex app-server 自动校验会话存在、provider 与工作目录一致；切换 provider 时必须重新发起完整审查。
   - 轮次上限由调用方按改动规模决定（默认 2，最多 5）；无「严重问题」即通过，出现 BLOCK 修复后须复审 PASS 或人工核对才可推送。
 EOF
 }
@@ -26,12 +51,17 @@ EOF
 MODE="review"
 SESSION_ID=""
 BASE_REF=""
+USE_OPENROUTER=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
       usage
       exit 0
+      ;;
+    --openrouter)
+      USE_OPENROUTER=1
+      shift
       ;;
     --base)
       if [[ $# -lt 2 ]]; then
@@ -43,8 +73,8 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --resume)
-      if [[ $# -lt 2 ]]; then
-        echo "错误: --resume 需要提供会话 ID 或 last" >&2
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "错误: --resume 需要提供上一轮审查的明确会话 ID" >&2
         usage >&2
         exit 2
       fi
@@ -87,9 +117,35 @@ if ! command -v codex >/dev/null 2>&1; then
   exit 127
 fi
 
-WORKDIR="$(cd "$RAW_WORKDIR" && pwd)"
+WORKDIR="$(CDPATH='' cd -P -- "$RAW_WORKDIR" && pwd -P)"
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+
+if [[ "$MODE" == "resume" && "$SESSION_ID" == "last" ]]; then
+  echo "错误: 推送前复审禁止使用模糊的 --resume last（可能误续其他会话或静默新建空会话导致缺失上一轮 BLOCK 上下文），请传入明确的会话 ID 或重新发起完整审查。" >&2
+  exit 2
+fi
+
+ACTIVE_MODEL="$CODEX_REVIEW_MODEL"
+EXPECTED_PROVIDER="openai"
+OPENROUTER_RESOLVED_KEY=""
+
+if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+  PROFILE_FILE="${CODEX_HOME_DIR}/${CODEX_OPENROUTER_PROFILE}.config.toml"
+  if [[ ! -f "$PROFILE_FILE" ]]; then
+    echo "错误: 未找到 OpenRouter Profile 配置: ${PROFILE_FILE}（请先运行 ai-rules-kit 的 ./install.sh）。" >&2
+    exit 2
+  fi
+  openrouter_resolve_key
+  openrouter_verify_credit_limit "$OPENROUTER_RESOLVED_KEY"
+  ACTIVE_MODEL="$CODEX_REVIEW_OPENROUTER_MODEL"
+  EXPECTED_PROVIDER="openrouter"
+fi
+
+SECRET_DENY_FS="$(codex_build_secret_deny_toml)"
 
 if [[ "$MODE" == "resume" ]]; then
+  codex_verify_resume_session "$CODEX_HOME_DIR" "$SESSION_ID" "$EXPECTED_PROVIDER" "$WORKDIR"
+
   RESUME_PROMPT="请进行新一轮推送 CI 前只读复审：核对上一轮指出的「严重问题」是否已彻底修复、是否引入新的严重问题。"
   if [[ -n "$EXTRA_CONTEXT" ]]; then
     RESUME_PROMPT="${RESUME_PROMPT}
@@ -103,11 +159,23 @@ if [[ "$MODE" == "resume" ]]; then
 2. 严重问题（阻断）：无则写「无」；每条写清 文件:行号、问题本质、触发条件与修复方向
 3. 建议（非阻断）：可选优化项，不阻断通过"
 
-  cd "$WORKDIR"
-  if [[ "$SESSION_ID" == "last" ]]; then
-    exec codex exec --sandbox read-only resume -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" --last -- "$RESUME_PROMPT"
+  CDPATH='' cd -P -- "$WORKDIR"
+  CMD=(codex exec)
+  if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+    CMD+=(-p "$CODEX_OPENROUTER_PROFILE")
+  fi
+  CMD+=(
+    -c 'default_permissions="ai_rules_kit_guard"'
+    -c 'permissions.ai_rules_kit_guard.extends=":read-only"'
+    -c "permissions.ai_rules_kit_guard.filesystem=${SECRET_DENY_FS}"
+    resume -m "$ACTIVE_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" -- "$SESSION_ID" "$RESUME_PROMPT"
+  )
+
+  if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+    OPENROUTER_API_KEY="$OPENROUTER_RESOLVED_KEY" exec "${CMD[@]}"
   else
-    exec codex exec --sandbox read-only resume -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" -- "$SESSION_ID" "$RESUME_PROMPT"
+    unset OPENROUTER_API_KEY
+    exec "${CMD[@]}"
   fi
 fi
 
@@ -139,5 +207,23 @@ REVIEW_PROMPT="${REVIEW_PROMPT}
 2. 严重问题（阻断）：无则写「无」；有则逐条列明 文件:行号、问题、触发/影响、修复方向
 3. 建议（非阻断）：无则写「无」；有则简要列出"
 
-CMD=(codex exec --cd "$WORKDIR" --sandbox read-only -m "$CODEX_REVIEW_MODEL" -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT" -- "$REVIEW_PROMPT")
-exec "${CMD[@]}"
+CMD=(codex exec)
+if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+  CMD+=(-p "$CODEX_OPENROUTER_PROFILE")
+fi
+CMD+=(
+  --cd "$WORKDIR"
+  -c 'default_permissions="ai_rules_kit_guard"'
+  -c 'permissions.ai_rules_kit_guard.extends=":read-only"'
+  -c "permissions.ai_rules_kit_guard.filesystem=${SECRET_DENY_FS}"
+  -m "$ACTIVE_MODEL"
+  -c "model_reasoning_effort=$CODEX_REVIEW_EFFORT"
+  -- "$REVIEW_PROMPT"
+)
+
+if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+  OPENROUTER_API_KEY="$OPENROUTER_RESOLVED_KEY" exec "${CMD[@]}"
+else
+  unset OPENROUTER_API_KEY
+  exec "${CMD[@]}"
+fi

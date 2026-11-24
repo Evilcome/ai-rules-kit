@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# claude-advisor-openrouter: AGY 内置 Claude 额度不足时的 OpenRouter 独立盲评兜底脚本
+# 作用：通过 Claude Code CLI 走 OpenRouter Anthropic 兼容接口，强制服务端 Credit Limit 核验、全前缀 provider 隔离、只读沙盒与零会话残留。
+
+resolve_script_dir() {
+  local src="$1"
+  while [[ -L "$src" ]]; do
+    local dir target
+    dir="$(CDPATH='' cd -P -- "$(dirname "$src")" && pwd -P)"
+    target="$(readlink "$src")"
+    if [[ "$target" == /* ]]; then
+      src="$target"
+    else
+      src="${dir}/${target}"
+    fi
+  done
+  CDPATH='' cd -P -- "$(dirname "$src")" && pwd -P
+}
+
+SCRIPT_DIR="$(resolve_script_dir "$0")"
+# shellcheck source=../lib/openrouter-guard.sh
+source "${SCRIPT_DIR}/../lib/openrouter-guard.sh"
+
+CLAUDE_ADVISOR_OPUS_MODEL="${CLAUDE_ADVISOR_OPUS_MODEL:-anthropic/claude-opus-5.5}"
+CLAUDE_ADVISOR_SONNET_MODEL="${CLAUDE_ADVISOR_SONNET_MODEL:-anthropic/claude-sonnet-5.5}"
+CLAUDE_ADVISOR_MODEL="${CLAUDE_ADVISOR_MODEL:-}"
+CLAUDE_ADVISOR_EFFORT="${CLAUDE_ADVISOR_EFFORT:-high}"
+CLAUDE_ADVISOR_MAX_BUDGET_USD="${CLAUDE_ADVISOR_MAX_BUDGET_USD-2}"
+OPENROUTER_ANTHROPIC_BASE_URL="https://openrouter.ai/api"
+
+usage() {
+  cat <<'EOF'
+用法:
+  claude-advisor-openrouter [--tier opus|sonnet] [--effort <推理强度>] [--max-budget <美元>] <工作目录> "<盲评 brief>"
+
+默认档位（可用参数或环境变量覆盖）:
+  --tier opus    架构设计 / 大方案盲评 / 疑难复核（默认: anthropic/claude-opus-5.5）
+  --tier sonnet  关键页面文案与交互评审 / 中等方案二审（默认: anthropic/claude-sonnet-5.5）
+
+密钥与环境变量:
+  OPENROUTER_API_KEY_FILE        推荐专用密钥文件（默认: ~/.config/ai-rules-kit/openrouter.key），未配置时回退读取 OPENROUTER_API_KEY
+  CLAUDE_ADVISOR_OPUS_MODEL      Opus 档位 OpenRouter 模型（默认: anthropic/claude-opus-5.5）
+  CLAUDE_ADVISOR_SONNET_MODEL    Sonnet 档位 OpenRouter 模型（默认: anthropic/claude-sonnet-5.5）
+  CLAUDE_ADVISOR_MODEL           显式覆盖本次模型（优先级高于 --tier）
+  CLAUDE_ADVISOR_EFFORT          推理强度（默认: high）
+  CLAUDE_ADVISOR_MAX_BUDGET_USD  单次客户端估算停止阈值美元（默认: 2；设为空可不传；服务端硬顶由 OpenRouter Credit Limit 保证）
+
+说明:
+  - 调用前自动查询固定官方接口 https://openrouter.ai/api/v1/key 核验服务端 Credit Limit 与余额均为有限正数。
+  - 子进程内动态清除所有 CLAUDE_* / ANTHROPIC_* / VERTEX_* / CLOUD_ML_* / OPENROUTER_* 变量，仅固定路由至 https://openrouter.ai/api 并置空 ANTHROPIC_API_KEY。
+  - 强制只读工具集（Read,Grep,Glob）、目录限制（--restricted）、无审批挂起与零会话落盘。
+EOF
+}
+
+TIER="opus"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --tier)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "错误: --tier 需要提供 opus 或 sonnet" >&2
+        usage >&2
+        exit 2
+      fi
+      case "$2" in
+        opus|sonnet)
+          TIER="$2"
+          ;;
+        *)
+          echo "错误: --tier 仅支持 opus 或 sonnet，收到: $2" >&2
+          usage >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
+    --effort)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "错误: --effort 需要提供推理强度（例如: high, xhigh）" >&2
+        usage >&2
+        exit 2
+      fi
+      CLAUDE_ADVISOR_EFFORT="$2"
+      shift 2
+      ;;
+    --max-budget)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "错误: --max-budget 需要提供美元上限（例如: 2）" >&2
+        usage >&2
+        exit 2
+      fi
+      CLAUDE_ADVISOR_MAX_BUDGET_USD="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "错误: 不支持的参数 $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ -z "$CLAUDE_ADVISOR_EFFORT" ]]; then
+  echo "错误: 推理强度不能为空" >&2
+  exit 2
+fi
+
+if [[ $# -lt 2 ]]; then
+  echo "错误: 请提供 <工作目录> 和 <盲评 brief>" >&2
+  usage >&2
+  exit 2
+fi
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo "错误: 未找到 claude 命令。请先安装 Claude Code CLI（例如: npm i -g @anthropic-ai/claude-code）。" >&2
+  exit 127
+fi
+
+RAW_WORKDIR="$1"
+shift
+BRIEF="$*"
+
+if [[ ! -d "$RAW_WORKDIR" ]]; then
+  echo "错误: 工作目录不存在: $RAW_WORKDIR" >&2
+  exit 2
+fi
+
+WORKDIR="$(CDPATH='' cd -P -- "$RAW_WORKDIR" && pwd -P)"
+
+OPENROUTER_RESOLVED_KEY=""
+openrouter_resolve_key
+openrouter_verify_credit_limit "$OPENROUTER_RESOLVED_KEY"
+
+if [[ -n "$CLAUDE_ADVISOR_MODEL" ]]; then
+  ACTIVE_MODEL="$CLAUDE_ADVISOR_MODEL"
+elif [[ "$TIER" == "sonnet" ]]; then
+  ACTIVE_MODEL="$CLAUDE_ADVISOR_SONNET_MODEL"
+else
+  ACTIVE_MODEL="$CLAUDE_ADVISOR_OPUS_MODEL"
+fi
+
+ACTIVE_EFFORT="$CLAUDE_ADVISOR_EFFORT"
+ACTIVE_BUDGET="$CLAUDE_ADVISOR_MAX_BUDGET_USD"
+ACTIVE_KEY="$OPENROUTER_RESOLVED_KEY"
+ACTIVE_BASE_URL="$OPENROUTER_ANTHROPIC_BASE_URL"
+
+ADVISOR_SYSTEM_APPEND="【临时角色：独立只读顾问（由主控 Gemini 通过 OpenRouter 兜底触发）】
+1. 你处于严格只读模式，严禁尝试修改任何文件或运行命令。
+2. 请自主使用 Read/Grep/Glob 核实工作区内的代码与数据；每条关键判断必须明确标注是「代码/数据实证」还是「推测/假设」。
+3. 用中文直接、简洁地给出独立判断、备选对比与潜在风险，不要客套。"
+
+CMD=(
+  claude -p
+  --model "$ACTIVE_MODEL"
+  --effort "$ACTIVE_EFFORT"
+  --restricted
+  --strict-mcp-config
+  --tools "Read,Grep,Glob"
+  --allowedTools "Read,Grep,Glob"
+  --permission-mode dontAsk
+  --permission-prompts none
+  --no-session-persistence
+  --append-system-prompt "$ADVISOR_SYSTEM_APPEND"
+)
+
+if [[ -n "$ACTIVE_BUDGET" ]]; then
+  CMD+=(--max-budget-usd "$ACTIVE_BUDGET")
+fi
+
+CMD+=(-- "$BRIEF")
+
+CDPATH='' cd -P -- "$WORKDIR"
+
+# 动态清除所有可能改变 Claude Code 路由或覆盖模型的环境变量（涵盖 Bedrock/Vertex/Foundry/Mantle/AWS/GCP 及未来新增开关）
+while IFS= read -r env_name; do
+  case "$env_name" in
+    CLAUDE_*|ANTHROPIC_*|VERTEX_*|CLOUD_ML_*|OPENROUTER_*)
+      unset "$env_name"
+      ;;
+  esac
+done < <(compgen -e)
+
+ANTHROPIC_BASE_URL="$ACTIVE_BASE_URL" \
+ANTHROPIC_AUTH_TOKEN="$ACTIVE_KEY" \
+ANTHROPIC_API_KEY="" \
+exec "${CMD[@]}"

@@ -4,31 +4,65 @@ set -euo pipefail
 # codex-worker: 主控 Gemini 调用 Codex 的安全包装脚本
 # 作用：固定开发模型、按难度切换推理档位、强制工作目录与沙盒边界，避免直接调用裸 `codex exec`。
 
+resolve_script_dir() {
+  local src="$1"
+  while [[ -L "$src" ]]; do
+    local dir target
+    dir="$(CDPATH='' cd -P -- "$(dirname "$src")" && pwd -P)"
+    target="$(readlink "$src")"
+    if [[ "$target" == /* ]]; then
+      src="$target"
+    else
+      src="${dir}/${target}"
+    fi
+  done
+  CDPATH='' cd -P -- "$(dirname "$src")" && pwd -P
+}
+
+SCRIPT_DIR="$(resolve_script_dir "$0")"
+# shellcheck source=../lib/openrouter-guard.sh
+source "${SCRIPT_DIR}/../lib/openrouter-guard.sh"
+
 # 默认 Codex 开发模型与推理档位（可通过 --effort 或环境变量覆盖）
 CODEX_WORKER_MODEL="${CODEX_WORKER_MODEL:-gpt-6.2-astra}"
+CODEX_WORKER_OPENROUTER_MODEL="${CODEX_WORKER_OPENROUTER_MODEL:-openai/gpt-6.2-astra}"
 CODEX_WORKER_EFFORT="${CODEX_WORKER_EFFORT:-high}"
+CODEX_OPENROUTER_PROFILE="${CODEX_OPENROUTER_PROFILE:-openrouter}"
 
 usage() {
   cat <<'EOF'
 用法:
-  codex-worker [--effort <推理强度>] [--readonly] <工作目录> "<完整任务说明>"
+  codex-worker [--openrouter] [--effort <推理强度>] [--readonly] <工作目录> "<完整任务说明>"
   codex-worker [--effort <推理强度>] [--readonly] --resume <会话ID|last> <工作目录> "<追加指令>"
+  codex-worker --openrouter [--effort <推理强度>] [--readonly] --resume <会话ID> <工作目录> "<追加指令>"
 
 默认档位（可用 --effort 或环境变量覆盖，透传给 Codex CLI 校验）:
-  CODEX_WORKER_MODEL   开发模型（默认: gpt-6.2-astra）
-  CODEX_WORKER_EFFORT  推理强度（默认: high；高难度任务可传 --effort xhigh）
+  CODEX_WORKER_MODEL             原厂开发模型（默认: gpt-6.2-astra）
+  CODEX_WORKER_OPENROUTER_MODEL  OpenRouter 兜底模型（默认: openai/gpt-6.2-astra）
+  CODEX_WORKER_EFFORT            推理强度（默认: high；高难度任务可传 --effort xhigh）
+  CODEX_OPENROUTER_PROFILE       OpenRouter Profile 名（默认: openrouter）
+
+说明:
+  - 传入 --openrouter 时通过 -p openrouter 走 OpenRouter 兜底，默认优先读取 ~/.config/ai-rules-kit/openrouter.key，并在调用前自动校验服务端 Credit Limit。
+  - 通过 CLI -c 规则强制权限边界（:workspace / :read-only）并禁止工具子进程读取密钥文件；原厂模式清除 OPENROUTER_API_KEY，OpenRouter 模式通过 openrouter.config.toml 排除工具子进程环境变量。
+  - 严禁跨 provider 使用 --resume；--openrouter 模式禁止模糊 --resume last，必须传明确会话 ID 或新开会话。
 EOF
 }
 
 MODE="exec"
-SANDBOX_MODE="workspace-write"
+PERM_EXTENDS=":workspace"
 SESSION_ID=""
+USE_OPENROUTER=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
       usage
       exit 0
+      ;;
+    --openrouter)
+      USE_OPENROUTER=1
+      shift
       ;;
     --effort)
       if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
@@ -40,11 +74,11 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --readonly)
-      SANDBOX_MODE="read-only"
+      PERM_EXTENDS=":read-only"
       shift
       ;;
     --resume)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "错误: --resume 需要提供会话 ID 或 last" >&2
         usage >&2
         exit 2
@@ -93,14 +127,57 @@ if [[ ! -d "$RAW_WORKDIR" ]]; then
   exit 2
 fi
 
-WORKDIR="$(cd "$RAW_WORKDIR" && pwd)"
+WORKDIR="$(CDPATH='' cd -P -- "$RAW_WORKDIR" && pwd -P)"
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+
+ACTIVE_MODEL="$CODEX_WORKER_MODEL"
+EXPECTED_PROVIDER="openai"
+OPENROUTER_RESOLVED_KEY=""
+
+if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+  PROFILE_FILE="${CODEX_HOME_DIR}/${CODEX_OPENROUTER_PROFILE}.config.toml"
+  if [[ ! -f "$PROFILE_FILE" ]]; then
+    echo "错误: 未找到 OpenRouter Profile 配置: ${PROFILE_FILE}（请先运行 ai-rules-kit 的 ./install.sh）。" >&2
+    exit 2
+  fi
+  if [[ "$MODE" == "resume" && "$SESSION_ID" == "last" ]]; then
+    echo "错误: --openrouter 模式禁止模糊使用 --resume last（可能恢复错旧会话或静默新建会话），请传入明确的 OpenRouter 会话 ID 或新开会话。" >&2
+    exit 2
+  fi
+  openrouter_resolve_key
+  openrouter_verify_credit_limit "$OPENROUTER_RESOLVED_KEY"
+  ACTIVE_MODEL="$CODEX_WORKER_OPENROUTER_MODEL"
+  EXPECTED_PROVIDER="openrouter"
+fi
+
+if [[ "$MODE" == "resume" && "$SESSION_ID" != "last" ]]; then
+  codex_verify_resume_session "$CODEX_HOME_DIR" "$SESSION_ID" "$EXPECTED_PROVIDER"
+fi
+
+SECRET_DENY_FS="$(codex_build_secret_deny_toml)"
 
 if [[ "$MODE" == "resume" ]]; then
-  cd "$WORKDIR"
+  CDPATH='' cd -P -- "$WORKDIR"
+  CMD=(codex exec)
+  if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+    CMD+=(-p "$CODEX_OPENROUTER_PROFILE")
+  fi
+  CMD+=(
+    -c 'default_permissions="ai_rules_kit_guard"'
+    -c "permissions.ai_rules_kit_guard.extends=\"${PERM_EXTENDS}\""
+    -c "permissions.ai_rules_kit_guard.filesystem=${SECRET_DENY_FS}"
+    resume -m "$ACTIVE_MODEL" -c "model_reasoning_effort=$CODEX_WORKER_EFFORT"
+  )
   if [[ "$SESSION_ID" == "last" ]]; then
-    exec codex exec --sandbox "$SANDBOX_MODE" resume -m "$CODEX_WORKER_MODEL" -c "model_reasoning_effort=$CODEX_WORKER_EFFORT" --last -- "$TASK"
+    CMD+=(--last -- "$TASK")
   else
-    exec codex exec --sandbox "$SANDBOX_MODE" resume -m "$CODEX_WORKER_MODEL" -c "model_reasoning_effort=$CODEX_WORKER_EFFORT" -- "$SESSION_ID" "$TASK"
+    CMD+=(-- "$SESSION_ID" "$TASK")
+  fi
+  if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+    OPENROUTER_API_KEY="$OPENROUTER_RESOLVED_KEY" exec "${CMD[@]}"
+  else
+    unset OPENROUTER_API_KEY
+    exec "${CMD[@]}"
   fi
 fi
 
@@ -117,5 +194,23 @@ WORKER_PROMPT="【临时角色：后台编码工人（由主控 Gemini 委派）
 【任务说明】
 ${TASK}"
 
-CMD=(codex exec --cd "$WORKDIR" --sandbox "$SANDBOX_MODE" -m "$CODEX_WORKER_MODEL" -c "model_reasoning_effort=$CODEX_WORKER_EFFORT" -- "$WORKER_PROMPT")
-exec "${CMD[@]}"
+CMD=(codex exec)
+if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+  CMD+=(-p "$CODEX_OPENROUTER_PROFILE")
+fi
+CMD+=(
+  --cd "$WORKDIR"
+  -c 'default_permissions="ai_rules_kit_guard"'
+  -c "permissions.ai_rules_kit_guard.extends=\"${PERM_EXTENDS}\""
+  -c "permissions.ai_rules_kit_guard.filesystem=${SECRET_DENY_FS}"
+  -m "$ACTIVE_MODEL"
+  -c "model_reasoning_effort=$CODEX_WORKER_EFFORT"
+  -- "$WORKER_PROMPT"
+)
+
+if [[ "$USE_OPENROUTER" -eq 1 ]]; then
+  OPENROUTER_API_KEY="$OPENROUTER_RESOLVED_KEY" exec "${CMD[@]}"
+else
+  unset OPENROUTER_API_KEY
+  exec "${CMD[@]}"
+fi

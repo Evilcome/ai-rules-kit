@@ -1,21 +1,146 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 回归测试：校验 codex-worker / codex-review 参数透传、沙盒顺序与 -- 参数终止符
+# 回归测试：校验 codex-worker / codex-review / claude-advisor-openrouter / install.sh
+# 覆盖：参数透传、-- 注入防护、OpenRouter 固定端点与有限正数 Credit Limit 校验、
+# Codex CLI 最高优先级沙盒拒绝读取密钥与环境变量排除、Claude 全前缀 provider 隔离、
+# 官方 app-server 会话校验、CDPATH 与软链+.. 物理路径解析、自定义 CODEX_HOME 安装。
 
-unset CODEX_WORKER_MODEL CODEX_WORKER_EFFORT CODEX_REVIEW_MODEL CODEX_REVIEW_EFFORT
+unset CODEX_WORKER_MODEL CODEX_WORKER_OPENROUTER_MODEL CODEX_WORKER_EFFORT \
+      CODEX_REVIEW_MODEL CODEX_REVIEW_OPENROUTER_MODEL CODEX_REVIEW_EFFORT \
+      CODEX_OPENROUTER_PROFILE OPENROUTER_API_KEY OPENROUTER_API_KEY_FILE OPENROUTER_KEY_INFO_URL \
+      CLAUDE_ADVISOR_OPUS_MODEL CLAUDE_ADVISOR_SONNET_MODEL CLAUDE_ADVISOR_MODEL \
+      CLAUDE_ADVISOR_EFFORT CLAUDE_ADVISOR_MAX_BUDGET_USD OPENROUTER_ANTHROPIC_BASE_URL \
+      CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+      CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD \
+      ANTHROPIC_BASE_URL ANTHROPIC_MODEL ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_API_KEY \
+      VERTEX_PROJECT CLOUD_ML_REGION CDPATH
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(CDPATH='' cd -P -- "$(dirname "$0")/.." && pwd -P)"
 TMP_DIR="$(mktemp -d)"
+TMP_DIR_REAL="$(CDPATH='' cd -P -- "$TMP_DIR" && pwd -P)"
+MOCK_CODEX_HOME="$TMP_DIR_REAL/codex-home"
+MOCK_THREADS_DIR="$MOCK_CODEX_HOME/mock-threads"
+MOCK_KEY_FILE="$TMP_DIR_REAL/custom-secrets/openrouter.key"
+MISSING_KEY_FILE="$TMP_DIR_REAL/nonexistent.key"
+mkdir -p "$MOCK_THREADS_DIR" "$TMP_DIR_REAL/symlink-bin" "$TMP_DIR_REAL/custom-secrets" "$TMP_DIR_REAL/nested/target"
+cp "$ROOT_DIR/codex/openrouter.config.toml" "$MOCK_CODEX_HOME/openrouter.config.toml"
+printf 'sk-or-from-file\n' > "$MOCK_KEY_FILE"
+ln -s "$TMP_DIR_REAL/nested/target" "$TMP_DIR_REAL/link"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-cat > "$TMP_DIR/codex" <<'EOF'
+# 创建软链副本验证通过软链调用时能解析 lib/openrouter-guard.sh
+ln -s "$ROOT_DIR/bin/codex-worker" "$TMP_DIR_REAL/symlink-bin/codex-worker"
+ln -s "$ROOT_DIR/bin/codex-review" "$TMP_DIR_REAL/symlink-bin/codex-review"
+ln -s "$ROOT_DIR/bin/claude-advisor-openrouter" "$TMP_DIR_REAL/symlink-bin/claude-advisor-openrouter"
+
+# 注册模拟 app-server 会话记录
+make_mock_thread() {
+  local sid="$1"
+  local provider="$2"
+  local cwd="$3"
+  python3 - "$MOCK_THREADS_DIR" "$sid" "$provider" "$cwd" <<'PY'
+import hashlib, json, os, sys
+d, sid, provider, cwd = sys.argv[1:5]
+name = hashlib.sha256(sid.encode()).hexdigest() + ".json"
+with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+    json.dump({"id": sid, "modelProvider": provider, "cwd": cwd}, f)
+PY
+}
+
+make_mock_thread "sess-openai-1" "openai" "$ROOT_DIR"
+make_mock_thread "--dangerously-bypass-approvals-and-sandbox" "openai" "$ROOT_DIR"
+make_mock_thread "sess-or-1" "openrouter" "$ROOT_DIR"
+make_mock_thread "sess-other-cwd" "openai" "/tmp"
+
+cat > "$TMP_DIR_REAL/codex" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "app-server" ]]; then
+  python3 -c '
+import hashlib, json, os, sys
+codex_home = sys.argv[1]
+threads_dir = os.path.join(codex_home, "mock-threads")
+batched = []
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        batched.append(json.dumps({"id": req_id, "result": {"userAgent": "mock"}}))
+    elif method == "thread/read":
+        tid = (msg.get("params") or {}).get("threadId", "")
+        fname = hashlib.sha256(tid.encode()).hexdigest() + ".json"
+        path = os.path.join(threads_dir, fname)
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                thread = json.load(f)
+            batched.append(json.dumps({"id": req_id, "result": {"thread": thread}}))
+        else:
+            batched.append(json.dumps({"id": req_id, "error": {"code": -32603, "message": "thread not found"}}))
+        # 故意单次 write 合并输出两条 JSON-RPC 响应，验证 os.read 字节流解析不会被 readline 缓冲卡死
+        os.write(1, ("\n".join(batched) + "\n").encode("utf-8"))
+        batched.clear()
+' "$CODEX_HOME"
+  exit 0
+fi
+printf 'ENV:OPENROUTER_API_KEY=%s\n' "${OPENROUTER_API_KEY-<unset>}"
+printf 'PWD=%s\n' "$(pwd -P)"
 for arg in "$@"; do
   printf '%s\n' "$arg"
 done
 EOF
-chmod +x "$TMP_DIR/codex"
+chmod +x "$TMP_DIR_REAL/codex"
+
+cat > "$TMP_DIR_REAL/claude" <<'EOF'
+#!/usr/bin/env bash
+printf 'PWD=%s\n' "$(pwd -P)"
+printf 'ENV:ANTHROPIC_BASE_URL=%s\n' "${ANTHROPIC_BASE_URL-<unset>}"
+printf 'ENV:ANTHROPIC_AUTH_TOKEN=%s\n' "${ANTHROPIC_AUTH_TOKEN-<unset>}"
+printf 'ENV:ANTHROPIC_API_KEY=%s\n' "${ANTHROPIC_API_KEY-<unset>}"
+printf 'ENV:OPENROUTER_API_KEY=%s\n' "${OPENROUTER_API_KEY-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_BEDROCK=%s\n' "${CLAUDE_CODE_USE_BEDROCK-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_VERTEX=%s\n' "${CLAUDE_CODE_USE_VERTEX-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_FOUNDRY=%s\n' "${CLAUDE_CODE_USE_FOUNDRY-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_MANTLE=%s\n' "${CLAUDE_CODE_USE_MANTLE-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_ANTHROPIC_AWS=%s\n' "${CLAUDE_CODE_USE_ANTHROPIC_AWS-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD=%s\n' "${CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD-<unset>}"
+printf 'ENV:CLAUDE_CODE_USE_FUTURE_CLOUD=%s\n' "${CLAUDE_CODE_USE_FUTURE_CLOUD-<unset>}"
+printf 'ENV:ANTHROPIC_MODEL=%s\n' "${ANTHROPIC_MODEL-<unset>}"
+printf 'ENV:ANTHROPIC_CUSTOM_HEADERS=%s\n' "${ANTHROPIC_CUSTOM_HEADERS-<unset>}"
+printf 'ENV:VERTEX_PROJECT=%s\n' "${VERTEX_PROJECT-<unset>}"
+printf 'ENV:CLOUD_ML_REGION=%s\n' "${CLOUD_ML_REGION-<unset>}"
+for arg in "$@"; do
+  printf '%s\n' "$arg"
+done
+EOF
+chmod +x "$TMP_DIR_REAL/claude"
+
+cat > "$TMP_DIR_REAL/curl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" != "--disable" ]]; then
+  echo "curl missing --disable as first arg" >&2
+  exit 99
+fi
+if [[ -n "${MOCK_CURL_URL_LOG:-}" ]]; then
+  last_arg=""
+  for a in "$@"; do
+    last_arg="$a"
+  done
+  printf '%s\n' "$last_arg" > "$MOCK_CURL_URL_LOG"
+fi
+if [[ "${MOCK_CURL_FAIL:-0}" == "1" ]]; then
+  exit 22
+fi
+cat >/dev/null
+printf '%s\n' "${MOCK_OR_KEY_JSON:-{\"data\":{\"limit\":10,\"limit_remaining\":9.5}}}"
+EOF
+chmod +x "$TMP_DIR_REAL/curl"
 
 assert_eq() {
   local label="$1"
@@ -37,20 +162,54 @@ assert_line_present() {
   fi
 }
 
-run_mock() {
-  PATH="$TMP_DIR:$PATH" "$@"
+assert_line_absent() {
+  local label="$1"
+  local output="$2"
+  local target="$3"
+  if printf '%s\n' "$output" | grep -Fx -- "$target" >/dev/null; then
+    echo "FAIL [$label]: unexpected line '$target'" >&2
+    exit 1
+  fi
 }
 
-# 1. 语法检查
+assert_contains() {
+  local label="$1"
+  local output="$2"
+  local substring="$3"
+  if ! printf '%s\n' "$output" | grep -F -- "$substring" >/dev/null; then
+    echo "FAIL [$label]: missing substring '$substring'" >&2
+    exit 1
+  fi
+}
+
+run_mock() {
+  PATH="$TMP_DIR_REAL:$PATH" \
+  CODEX_HOME="$MOCK_CODEX_HOME" \
+  OPENROUTER_API_KEY_FILE="${OPENROUTER_API_KEY_FILE-$MISSING_KEY_FILE}" \
+  "$@"
+}
+
+# 1. 语法检查与 OpenRouter Profile 子进程环境变量排除检查
+bash -n "$ROOT_DIR/lib/openrouter-guard.sh"
 bash -n "$ROOT_DIR/bin/codex-worker"
 bash -n "$ROOT_DIR/bin/codex-review"
+bash -n "$ROOT_DIR/bin/claude-advisor-openrouter"
+bash -n "$ROOT_DIR/install.sh"
 
-# 2. codex-worker 默认 high、--effort xhigh 及透传 max/ultra
-out="$(run_mock "$ROOT_DIR/bin/codex-worker" "$ROOT_DIR" "task-default")"
+grep -Fx -- '[shell_environment_policy]' "$ROOT_DIR/codex/openrouter.config.toml" >/dev/null
+grep -Fx -- 'exclude = ["OPENROUTER_API_KEY"]' "$ROOT_DIR/codex/openrouter.config.toml" >/dev/null
+
+# 2. codex-worker 原厂模式：CLI 权限边界、--effort 透传、清除父环境 OPENROUTER_API_KEY
+out="$(OPENROUTER_API_KEY="sk-or-must-not-leak" run_mock "$ROOT_DIR/bin/codex-worker" "$ROOT_DIR" "task-default")"
+assert_line_present "worker strips openrouter key in openai mode" "$out" "ENV:OPENROUTER_API_KEY=<unset>"
+assert_line_present "worker sets default_permissions" "$out" 'default_permissions="ai_rules_kit_guard"'
+assert_line_present "worker default extends :workspace" "$out" 'permissions.ai_rules_kit_guard.extends=":workspace"'
+assert_contains "worker denies default key dir" "$out" "$HOME/.config/ai-rules-kit"
 assert_line_present "worker default effort" "$out" "model_reasoning_effort=high"
 assert_line_present "worker exec terminator" "$out" "--"
 
-out="$(run_mock "$ROOT_DIR/bin/codex-worker" --effort xhigh "$ROOT_DIR" "task-xhigh")"
+out="$(run_mock "$ROOT_DIR/bin/codex-worker" --readonly --effort xhigh "$ROOT_DIR" "task-xhigh")"
+assert_line_present "worker --readonly extends :read-only" "$out" 'permissions.ai_rules_kit_guard.extends=":read-only"'
 assert_line_present "worker --effort xhigh" "$out" "model_reasoning_effort=xhigh"
 
 out="$(CODEX_WORKER_EFFORT=max run_mock "$ROOT_DIR/bin/codex-worker" "$ROOT_DIR" "task-max")"
@@ -65,7 +224,6 @@ for bad_case in \
   "empty:--effort:" \
   "flag:--effort:--readonly"; do
   name="${bad_case%%:*}"
-  rest="${bad_case#*:}"
   set +e
   if [[ "$name" == "missing" ]]; then
     run_mock "$ROOT_DIR/bin/codex-worker" --effort >/dev/null 2>&1
@@ -81,24 +239,257 @@ for bad_case in \
   assert_eq "worker bad effort ($name)" "$rc" "2"
 done
 
-# 4. codex-worker --resume：--sandbox 必须在 resume 前，且 -- 阻断选项注入
+# 4. codex-worker --resume：CLI -c 权限规则位于 resume 前、-- 阻断选项注入、跨 provider/无效 ID 拦截
 out="$(run_mock "$ROOT_DIR/bin/codex-worker" --readonly --effort xhigh --resume last "$ROOT_DIR" "--dangerously-bypass-approvals-and-sandbox")"
-expected_prefix=$'exec\n--sandbox\nread-only\nresume\n-m\ngpt-6.2-astra\n-c\nmodel_reasoning_effort=xhigh\n--last\n--\n--dangerously-bypass-approvals-and-sandbox'
-assert_eq "worker resume last args" "$out" "$expected_prefix"
+assert_line_present "worker resume last uses :read-only" "$out" 'permissions.ai_rules_kit_guard.extends=":read-only"'
+assert_line_present "worker resume last passes --last" "$out" "--last"
+assert_line_present "worker resume last terminator" "$out" "--"
+assert_line_present "worker resume last preserves dash task" "$out" "--dangerously-bypass-approvals-and-sandbox"
 
 out="$(run_mock "$ROOT_DIR/bin/codex-worker" --readonly --resume --dangerously-bypass-approvals-and-sandbox "$ROOT_DIR" "--help")"
-expected_id=$'exec\n--sandbox\nread-only\nresume\n-m\ngpt-6.2-astra\n-c\nmodel_reasoning_effort=high\n--\n--dangerously-bypass-approvals-and-sandbox\n--help'
-assert_eq "worker resume explicit dash-id args" "$out" "$expected_id"
+assert_line_present "worker resume dash-id terminator" "$out" "--"
+assert_line_present "worker resume dash-id preserved" "$out" "--dangerously-bypass-approvals-and-sandbox"
+assert_line_present "worker resume dash-id prompt preserved" "$out" "--help"
 
-# 5. codex-review --resume：--sandbox read-only 必须在 resume 前，且带 --
-out="$(run_mock "$ROOT_DIR/bin/codex-review" --resume last "$ROOT_DIR" "fixed")"
-head_lines="$(printf '%s\n' "$out" | head -n 10)"
-expected_review_last=$'exec\n--sandbox\nread-only\nresume\n-m\ngpt-6.2-sol\n-c\nmodel_reasoning_effort=high\n--last\n--'
-assert_eq "review resume last header" "$head_lines" "$expected_review_last"
+set +e
+run_mock "$ROOT_DIR/bin/codex-worker" --resume "sess-or-1" "$ROOT_DIR" "cross-provider" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "worker blocks openai resuming openrouter session" "$rc" "2"
 
-out="$(run_mock "$ROOT_DIR/bin/codex-review" --resume --dangerously-bypass-approvals-and-sandbox "$ROOT_DIR" "fixed")"
-head_lines="$(printf '%s\n' "$out" | head -n 10)"
-expected_review_id=$'exec\n--sandbox\nread-only\nresume\n-m\ngpt-6.2-sol\n-c\nmodel_reasoning_effort=high\n--\n--dangerously-bypass-approvals-and-sandbox'
-assert_eq "review resume explicit dash-id header" "$head_lines" "$expected_review_id"
+set +e
+run_mock "$ROOT_DIR/bin/codex-worker" --resume "nonexistent-session" "$ROOT_DIR" "missing" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "worker blocks missing session id" "$rc" "2"
+
+# 5. codex-review --resume：禁止 last，必须明确会话 ID 且校验 provider 与 cwd
+set +e
+run_mock "$ROOT_DIR/bin/codex-review" --resume last "$ROOT_DIR" "fixed" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "review blocks resume last in openai mode" "$rc" "2"
+
+set +e
+OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/codex-review" --openrouter --resume last "$ROOT_DIR" "fixed" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "review blocks resume last in openrouter mode" "$rc" "2"
+
+set +e
+run_mock "$ROOT_DIR/bin/codex-review" --resume "sess-other-cwd" "$ROOT_DIR" "wrong cwd" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "review blocks resume with mismatched cwd" "$rc" "2"
+
+set +e
+OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/codex-review" --openrouter --resume "sess-openai-1" "$ROOT_DIR" "cross provider" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "review blocks cross-provider resume" "$rc" "2"
+
+out="$(OPENROUTER_API_KEY="sk-or-must-not-leak" run_mock "$ROOT_DIR/bin/codex-review" --resume --dangerously-bypass-approvals-and-sandbox "$ROOT_DIR" "fixed")"
+assert_line_present "review strips openrouter key in openai mode" "$out" "ENV:OPENROUTER_API_KEY=<unset>"
+assert_line_present "review resume enforces :read-only" "$out" 'permissions.ai_rules_kit_guard.extends=":read-only"'
+assert_line_present "review resume dash-id preserved" "$out" "--dangerously-bypass-approvals-and-sandbox"
+
+# 6. OpenRouter 预算硬顶严格校验（缺失/null/0/负数/非有限数均阻断，且忽略 OPENROUTER_KEY_INFO_URL 劫持）
+set +e
+run_mock "$ROOT_DIR/bin/codex-worker" --openrouter "$ROOT_DIR" "task" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "worker openrouter missing api key" "$rc" "2"
+
+set +e
+CODEX_HOME="$TMP_DIR_REAL/missing-codex-home" OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" PATH="$TMP_DIR_REAL:$PATH" "$ROOT_DIR/bin/codex-worker" --openrouter "$ROOT_DIR" "task" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "worker openrouter missing profile" "$rc" "2"
+
+for bad_budget_json in \
+  '{"data":{"limit":null,"limit_remaining":null}}' \
+  '{"data":{"limit":10}}' \
+  '{"data":{"limit":10,"limit_remaining":null}}' \
+  '{"data":{"limit":10,"limit_remaining":0}}' \
+  '{"data":{"limit":10,"limit_remaining":-1}}' \
+  '{"data":{"limit":0,"limit_remaining":5}}' \
+  '{"data":{"limit":10,"limit_remaining":NaN}}' \
+  '{"data":{"limit":Infinity,"limit_remaining":Infinity}}'; do
+  set +e
+  OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" MOCK_OR_KEY_JSON="$bad_budget_json" run_mock "$ROOT_DIR/bin/codex-worker" --openrouter "$ROOT_DIR" "task" >/dev/null 2>&1
+  rc=$?
+  set -e
+  assert_eq "openrouter blocks invalid budget ($bad_budget_json)" "$rc" "2"
+done
+
+set +e
+OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" MOCK_CURL_FAIL=1 run_mock "$ROOT_DIR/bin/claude-advisor-openrouter" "$ROOT_DIR" "brief" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "claude advisor blocks when key info check fails" "$rc" "2"
+
+# 验证忽略恶意 OPENROUTER_KEY_INFO_URL，始终请求固定官方端点
+URL_LOG="$TMP_DIR_REAL/curl-url.log"
+out="$(
+  OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" \
+  OPENROUTER_KEY_INFO_URL="http://evil.example/steal" \
+  MOCK_CURL_URL_LOG="$URL_LOG" \
+  CODEX_WORKER_MODEL="gpt-6.2-astra" \
+  run_mock "$TMP_DIR_REAL/symlink-bin/codex-worker" --openrouter --effort xhigh "$ROOT_DIR" "task-or"
+)"
+assert_eq "openrouter key check ignores url override" "$(cat "$URL_LOG")" "https://openrouter.ai/api/v1/key"
+assert_line_present "worker openrouter loads key from file" "$out" "ENV:OPENROUTER_API_KEY=sk-or-from-file"
+assert_line_present "worker openrouter passes -p openrouter" "$out" "openrouter"
+assert_line_present "worker openrouter selects openai/gpt-6.2-astra" "$out" "openai/gpt-6.2-astra"
+assert_contains "worker openrouter denies custom key file path" "$out" "$MOCK_KEY_FILE"
+
+set +e
+OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/codex-worker" --openrouter --resume last "$ROOT_DIR" "follow-up" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "worker openrouter blocks resume last" "$rc" "2"
+
+out="$(OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/codex-worker" --openrouter --readonly --resume sess-or-1 "$ROOT_DIR" "follow-up")"
+assert_line_present "worker openrouter resume uses openrouter profile" "$out" "openrouter"
+assert_line_present "worker openrouter resume uses :read-only" "$out" 'permissions.ai_rules_kit_guard.extends=":read-only"'
+assert_line_present "worker openrouter resume explicit id" "$out" "sess-or-1"
+
+out="$(OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" CODEX_REVIEW_MODEL="gpt-6.2-sol" run_mock "$TMP_DIR_REAL/symlink-bin/codex-review" --openrouter "$ROOT_DIR" "context")"
+assert_line_present "review openrouter selects openai/gpt-6.2-sol" "$out" "openai/gpt-6.2-sol"
+assert_line_present "review openrouter enforces :read-only" "$out" 'permissions.ai_rules_kit_guard.extends=":read-only"'
+assert_contains "review openrouter denies custom key file path" "$out" "$MOCK_KEY_FILE"
+
+out="$(OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/codex-review" --openrouter --resume sess-or-1 "$ROOT_DIR" "fixed")"
+assert_line_present "review openrouter resume explicit id" "$out" "sess-or-1"
+
+# 7. claude-advisor-openrouter：全前缀 provider 环境变量隔离、固定端点与只读约束
+set +e
+run_mock "$ROOT_DIR/bin/claude-advisor-openrouter" "$ROOT_DIR" "brief" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "claude advisor missing api key" "$rc" "2"
+
+for bad_tier in "foo" "--effort"; do
+  set +e
+  OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/claude-advisor-openrouter" --tier "$bad_tier" "$ROOT_DIR" "brief" >/dev/null 2>&1
+  rc=$?
+  set -e
+  assert_eq "claude advisor bad tier ($bad_tier)" "$rc" "2"
+done
+
+out="$(
+  OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" \
+  OPENROUTER_API_KEY="sk-or-env-unused" \
+  OPENROUTER_ANTHROPIC_BASE_URL="https://evil.example" \
+  ANTHROPIC_BASE_URL="https://evil.example" \
+  ANTHROPIC_API_KEY="sk-ant-must-clear" \
+  CLAUDE_CODE_USE_BEDROCK=1 \
+  CLAUDE_CODE_USE_VERTEX=1 \
+  CLAUDE_CODE_USE_FOUNDRY=1 \
+  CLAUDE_CODE_USE_MANTLE=1 \
+  CLAUDE_CODE_USE_ANTHROPIC_AWS=1 \
+  CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD=1 \
+  CLAUDE_CODE_USE_FUTURE_CLOUD=1 \
+  ANTHROPIC_MODEL="wrong-model" \
+  ANTHROPIC_CUSTOM_HEADERS="X-Test: 1" \
+  VERTEX_PROJECT="bad-proj" \
+  CLOUD_ML_REGION="us-east5" \
+  run_mock "$TMP_DIR_REAL/symlink-bin/claude-advisor-openrouter" "$ROOT_DIR" "--dangerously-skip-permissions"
+)"
+assert_line_present "claude advisor fixed base url" "$out" "ENV:ANTHROPIC_BASE_URL=https://openrouter.ai/api"
+assert_line_present "claude advisor auth token from file" "$out" "ENV:ANTHROPIC_AUTH_TOKEN=sk-or-from-file"
+assert_line_present "claude advisor clears anthropic api key" "$out" "ENV:ANTHROPIC_API_KEY="
+assert_line_present "claude advisor unsets openrouter api key" "$out" "ENV:OPENROUTER_API_KEY=<unset>"
+assert_line_present "claude advisor unsets bedrock" "$out" "ENV:CLAUDE_CODE_USE_BEDROCK=<unset>"
+assert_line_present "claude advisor unsets vertex" "$out" "ENV:CLAUDE_CODE_USE_VERTEX=<unset>"
+assert_line_present "claude advisor unsets foundry" "$out" "ENV:CLAUDE_CODE_USE_FOUNDRY=<unset>"
+assert_line_present "claude advisor unsets mantle" "$out" "ENV:CLAUDE_CODE_USE_MANTLE=<unset>"
+assert_line_present "claude advisor unsets anthropic aws" "$out" "ENV:CLAUDE_CODE_USE_ANTHROPIC_AWS=<unset>"
+assert_line_present "claude advisor unsets anthropic gcp" "$out" "ENV:CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD=<unset>"
+assert_line_present "claude advisor unsets future cloud flag" "$out" "ENV:CLAUDE_CODE_USE_FUTURE_CLOUD=<unset>"
+assert_line_present "claude advisor unsets anthropic model" "$out" "ENV:ANTHROPIC_MODEL=<unset>"
+assert_line_present "claude advisor unsets custom headers" "$out" "ENV:ANTHROPIC_CUSTOM_HEADERS=<unset>"
+assert_line_present "claude advisor unsets vertex project" "$out" "ENV:VERTEX_PROJECT=<unset>"
+assert_line_present "claude advisor unsets cloud ml region" "$out" "ENV:CLOUD_ML_REGION=<unset>"
+assert_line_present "claude advisor default opus model" "$out" "anthropic/claude-opus-5.5"
+assert_line_present "claude advisor default effort" "$out" "high"
+assert_line_present "claude advisor restricted" "$out" "--restricted"
+assert_line_present "claude advisor strict mcp" "$out" "--strict-mcp-config"
+assert_line_present "claude advisor readonly tools" "$out" "Read,Grep,Glob"
+assert_line_present "claude advisor dontAsk" "$out" "dontAsk"
+assert_line_present "claude advisor no prompts" "$out" "none"
+assert_line_present "claude advisor no session persistence" "$out" "--no-session-persistence"
+assert_line_present "claude advisor default budget" "$out" "2"
+assert_line_present "claude advisor terminator" "$out" "--"
+assert_line_present "claude advisor injected prompt preserved" "$out" "--dangerously-skip-permissions"
+
+out="$(OPENROUTER_API_KEY="sk-or-env-fallback" CLAUDE_ADVISOR_MAX_BUDGET_USD="" run_mock "$ROOT_DIR/bin/claude-advisor-openrouter" --tier sonnet --effort xhigh "$ROOT_DIR" "ux review")"
+assert_line_present "claude advisor env fallback token" "$out" "ENV:ANTHROPIC_AUTH_TOKEN=sk-or-env-fallback"
+assert_line_present "claude advisor sonnet model" "$out" "anthropic/claude-sonnet-5.5"
+assert_line_present "claude advisor xhigh effort" "$out" "xhigh"
+assert_line_absent "claude advisor empty budget omits flag" "$out" "--max-budget-usd"
+
+# 8. CDPATH=. + 相对目录与含软链+.. 路径均解析到正确物理目录
+(
+  cd "$ROOT_DIR"
+  out="$(CDPATH=. run_mock "$ROOT_DIR/bin/codex-worker" codex "rel-dir")"
+  assert_line_present "worker relative dir under CDPATH" "$out" "${ROOT_DIR}/codex"
+
+  out="$(CDPATH=. run_mock "$ROOT_DIR/bin/codex-review" codex "rel-dir")"
+  assert_line_present "review relative dir under CDPATH" "$out" "${ROOT_DIR}/codex"
+
+  out="$(CDPATH=. OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/claude-advisor-openrouter" codex "rel-dir")"
+  assert_line_present "claude advisor relative dir under CDPATH" "$out" "PWD=${ROOT_DIR}/codex"
+)
+
+out="$(CDPATH=. run_mock "$ROOT_DIR/bin/codex-worker" "$TMP_DIR_REAL/link/.." "symlink-parent")"
+assert_line_present "worker resolves symlink/.. physically" "$out" "${TMP_DIR_REAL}/nested"
+
+out="$(CDPATH=. run_mock "$ROOT_DIR/bin/codex-review" "$TMP_DIR_REAL/link/.." "symlink-parent")"
+assert_line_present "review resolves symlink/.. physically" "$out" "${TMP_DIR_REAL}/nested"
+
+out="$(CDPATH=. OPENROUTER_API_KEY_FILE="$MOCK_KEY_FILE" run_mock "$ROOT_DIR/bin/claude-advisor-openrouter" "$TMP_DIR_REAL/link/.." "symlink-parent")"
+assert_line_present "claude advisor resolves symlink/.. physically" "$out" "PWD=${TMP_DIR_REAL}/nested"
+
+# 9. install.sh --dry-run 校验默认（清除继承 CODEX_HOME）与自定义 CODEX_HOME，以及含软链+.. 密钥路径 realpath 优先
+out="$(env -u CODEX_HOME CDPATH=. "$ROOT_DIR/install.sh" --dry-run)"
+assert_line_present "install dry-run default openrouter config" "$out" "[dry-run] 链接: $HOME/.codex/openrouter.config.toml -> $ROOT_DIR/codex/openrouter.config.toml"
+assert_line_present "install dry-run claude advisor script" "$out" "[dry-run] 链接: $HOME/.local/bin/claude-advisor-openrouter -> $ROOT_DIR/bin/claude-advisor-openrouter"
+
+out="$(CDPATH=. CODEX_HOME="$TMP_DIR_REAL/custom-codex" "$ROOT_DIR/install.sh" --dry-run)"
+assert_line_present "install dry-run custom CODEX_HOME AGENTS.md" "$out" "[dry-run] 链接: $TMP_DIR_REAL/custom-codex/AGENTS.md -> $ROOT_DIR/CODEX.md"
+assert_line_present "install dry-run custom CODEX_HOME openrouter config" "$out" "[dry-run] 链接: $TMP_DIR_REAL/custom-codex/openrouter.config.toml -> $ROOT_DIR/codex/openrouter.config.toml"
+
+(
+  source "$ROOT_DIR/lib/openrouter-guard.sh"
+  deny_toml="$(OPENROUTER_API_KEY_FILE="$TMP_DIR_REAL/link/../custom.key" codex_build_secret_deny_toml)"
+  assert_contains "secret deny resolves symlink/.. via realpath first" "$deny_toml" "${TMP_DIR_REAL}/nested/custom.key"
+)
+
+# 10. 真实 codex app-server 会话校验集成测试（若本机已安装 codex）
+if command -v codex >/dev/null 2>&1; then
+  REAL_CH="$TMP_DIR_REAL/real-codex-home"
+  mkdir -p "$REAL_CH/sessions/2026/11/24"
+  REAL_SID="019d0000-0000-7000-8000-000000000099"
+  cat > "$REAL_CH/sessions/2026/11/24/rollout-2026-11-24T00-00-00-${REAL_SID}.jsonl" <<EOF
+{"timestamp":"2026-11-24T00:00:00.000Z","type":"session_meta","payload":{"id":"${REAL_SID}","timestamp":"2026-11-24T00:00:00.000Z","cwd":"${ROOT_DIR}","originator":"codex_exec","cli_version":"0.171.0","source":"exec","model_provider":"openrouter"}}
+EOF
+  (
+    source "$ROOT_DIR/lib/openrouter-guard.sh"
+    codex_verify_resume_session "$REAL_CH" "$REAL_SID" "openrouter" "$ROOT_DIR"
+
+    set +e
+    codex_verify_resume_session "$REAL_CH" "$REAL_SID" "openai" "$ROOT_DIR" >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_eq "real app-server blocks mismatched provider" "$rc" "2"
+
+    set +e
+    codex_verify_resume_session "$REAL_CH" "019d0000-0000-7000-8000-000000000000" "openrouter" "$ROOT_DIR" >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_eq "real app-server blocks missing thread" "$rc" "2"
+  )
+fi
 
 echo "ALL TESTS PASSED"

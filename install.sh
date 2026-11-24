@@ -12,7 +12,8 @@ elif [[ -n "${1:-}" ]]; then
   exit 2
 fi
 
-KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
+KIT_DIR="$(CDPATH='' cd -P -- "$(dirname "$0")" && pwd -P)"
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 
 link_item() {
@@ -47,7 +48,10 @@ link_item() {
 }
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  chmod +x "$KIT_DIR/bin/codex-worker" "$KIT_DIR/bin/codex-review"
+  chmod +x \
+    "$KIT_DIR/bin/codex-worker" \
+    "$KIT_DIR/bin/codex-review" \
+    "$KIT_DIR/bin/claude-advisor-openrouter"
 fi
 
 # 1. Antigravity 主控全局规则
@@ -56,12 +60,14 @@ link_item "$KIT_DIR/GEMINI.md" "$HOME/.gemini/config/GEMINI.md"
 # 2. Antigravity 内置 Claude 架构顾问 Skill
 link_item "$KIT_DIR/skills/claude-advisor" "$HOME/.gemini/config/skills/claude-advisor"
 
-# 3. Codex 全局规则（独立可用，与 GEMINI.md 共有原则对齐）
-link_item "$KIT_DIR/CODEX.md" "$HOME/.codex/AGENTS.md"
+# 3. Codex 全局规则与 OpenRouter 兜底 Profile（尊重自定义 CODEX_HOME）
+link_item "$KIT_DIR/CODEX.md" "${CODEX_HOME_DIR}/AGENTS.md"
+link_item "$KIT_DIR/codex/openrouter.config.toml" "${CODEX_HOME_DIR}/openrouter.config.toml"
 
-# 4. Codex 安全包装命令（开发 + 推送前审查）
+# 4. 安全包装命令（Codex 开发 / 推送前审查 / Claude OpenRouter 顾问兜底）
 link_item "$KIT_DIR/bin/codex-worker" "$HOME/.local/bin/codex-worker"
 link_item "$KIT_DIR/bin/codex-review" "$HOME/.local/bin/codex-review"
+link_item "$KIT_DIR/bin/claude-advisor-openrouter" "$HOME/.local/bin/claude-advisor-openrouter"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   echo ""
