@@ -292,6 +292,17 @@ out="$(OPENROUTER_API_KEY="sk-or-must-not-leak" run_mock "$ROOT_DIR/bin/codex-re
 assert_line_present "review strips openrouter key in openai mode" "$out" "ENV:OPENROUTER_API_KEY=<unset>"
 assert_line_present "review resume enforces :read-only" "$out" 'permissions.ai_rules_kit_guard.extends=":read-only"'
 assert_line_present "review resume dash-id preserved" "$out" "--dangerously-bypass-approvals-and-sandbox"
+assert_contains "review resume forbids speculative defensive block" "$out" "严禁基于假设性边界、内部过度防御或风格偏好提出新的 BLOCK"
+assert_contains "review resume requires real trigger path" "$out" "无法给出真实触发路径的一律不得判 BLOCK"
+
+out="$(run_mock "$ROOT_DIR/bin/codex-review" --help)"
+assert_contains "review help documents max 3 rounds" "$out" "默认 2，最多 3"
+
+out="$(run_mock "$ROOT_DIR/bin/codex-review" "$ROOT_DIR" "check-criteria")"
+assert_contains "review prompt requires real call path" "$out" "真实调用路径"
+assert_contains "review prompt excludes speculative boundaries" "$out" "无真实调用路径支撑的假设性边界与极端臆测"
+assert_contains "review prompt excludes internal over-defensive checks" "$out" "额外判空、二次校验、防御性 try/catch、锁、重试或兼容兜底"
+assert_contains "review prompt enforces proof bar" "$out" "无法指出当前代码真实触发路径的问题，一律不得判 BLOCK"
 
 # 6. OpenRouter 预算硬顶严格校验（缺失/null/0/负数/非有限数均阻断，且忽略 OPENROUTER_KEY_INFO_URL 劫持）
 set +e
