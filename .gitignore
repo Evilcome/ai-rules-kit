@@ -1,0 +1,12 @@
+# macOS / OS metadata
+.DS_Store
+Thumbs.db
+
+# Local secrets & environment files
+.env
+.env.*
+*.key
+
+# Backup files
+*.bak
+*.bak.*

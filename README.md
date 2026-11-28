@@ -11,6 +11,7 @@ ai-rules-kit/
 ├── codex/
 │   └── openrouter.config.toml         # Codex OpenRouter 兜底 Profile（-> ~/.codex/openrouter.config.toml，不含密钥并排除工具子进程环境变量）
 ├── lib/
+│   ├── install-manifest.sh            # 安装与卸载共享的软链清单（单一事实来源）
 │   └── openrouter-guard.sh            # 公共安全校验库（专用 Key 加载、服务端 Credit Limit 核验、Codex 会话 provider/cwd 校验）
 ├── skills/
 │   └── claude-advisor/
@@ -20,8 +21,9 @@ ai-rules-kit/
 │   ├── codex-review                   # 推送 CI 前只读审查脚本（默认 gpt-6.2-sol high，支持 --openrouter）
 │   └── claude-advisor-openrouter      # Claude 盲评 OpenRouter 兜底脚本（Claude Code CLI 只读模式，opus/sonnet 双档）
 ├── tests/
-│   └── test_codex_wrappers.sh         # 包装脚本回归测试（档位透传、OpenRouter 路由、只读约束与参数注入防护）
+│   └── test_codex_wrappers.sh         # 包装脚本与安装/卸载回归测试（档位透传、OpenRouter 路由、只读约束、参数注入防护与软链安装/卸载）
 ├── install.sh                         # 一键软链脚本（自动备份旧文件，支持 --dry-run）
+├── uninstall.sh                       # 一键卸载脚本（移除本套件创建的软链并恢复默认行为，支持 --dry-run / --restore-backup）
 └── README.md                          # 本说明
 ```
 
@@ -45,7 +47,8 @@ ai-rules-kit/
 在终端运行：
 
 ```bash
-cd /Users/wayne/Code/ai-rules-kit
+git clone https://github.com/Evilcome/ai-rules-kit.git
+cd ai-rules-kit
 ./install.sh --dry-run   # 先预览将要创建的软链
 ./install.sh             # 正式安装（已有旧文件会自动备份为 .bak）
 ```
@@ -93,3 +96,17 @@ codex login
 2. **验证 Codex 开发与推送 CI 前审查**：
    > 「把 `src/etl/aggregator.py` 的核心聚合算法重写以优化内存占用，接口保持不变，完成后准备推送 CI。」
    观察 Gemini 是否定好边界并用 `codex-worker`（`gpt-6.2-astra`，按难度选 `high` 或 `--effort xhigh`）后台实现、自己跑测试后，在推送前自动调用 `codex-review`（`gpt-6.2-sol high`）只读审查；无严重问题直接放行，出现 `BLOCK` 则修复后必须复审 `PASS` 或拆出交人工核对才可推送（默认最多 2 轮，较大改动或高风险逻辑最多 3 轮）。
+
+## 卸载与恢复默认行为
+
+如需移除 `install.sh` 创建的全部软链，让 Antigravity、Codex 和本地命令恢复默认行为：
+
+```bash
+./uninstall.sh --dry-run         # 先预览将要移除的软链
+./uninstall.sh                   # 移除指向当前仓库的软链（保留用户自有文件与历史备份）
+./uninstall.sh --restore-backup  # 移除软链并恢复 install.sh 生成的最新 .bak 备份
+```
+
+说明：
+* 脚本仅移除指向当前 `ai-rules-kit` 仓库的软链，绝不删除用户自有文件或指向其他位置的软链；同样尊重 `CODEX_HOME` 环境变量。
+* 不会删除用户手工创建的密钥文件（`~/.config/ai-rules-kit/openrouter.key`）与 `~/.zshrc` 中的 `PATH` 配置；若存在 `~/.gemini/config/skills/claude-advisor.bak.*` 备份，脚本会提示手动移除或移走，避免 Antigravity 继续扫描加载其中的 Skill。
