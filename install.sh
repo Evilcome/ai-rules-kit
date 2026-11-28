@@ -7,14 +7,35 @@ set -euo pipefail
 DRY_RUN=0
 if [[ "${1:-}" == "--dry-run" ]]; then
   DRY_RUN=1
+elif [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  echo "用法: $0 [--dry-run]"
+  exit 0
 elif [[ -n "${1:-}" ]]; then
   echo "用法: $0 [--dry-run]" >&2
   exit 2
 fi
 
-KIT_DIR="$(CDPATH='' cd -P -- "$(dirname "$0")" && pwd -P)"
+resolve_script_dir() {
+  local src="$1"
+  while [[ -L "$src" ]]; do
+    local dir target
+    dir="$(CDPATH='' cd -P -- "$(dirname -- "$src")" && pwd -P)"
+    target="$(readlink "$src")"
+    if [[ "$target" == /* ]]; then
+      src="$target"
+    else
+      src="${dir}/${target}"
+    fi
+  done
+  CDPATH='' cd -P -- "$(dirname -- "$src")" && pwd -P
+}
+
+KIT_DIR="$(resolve_script_dir "$0")"
 CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+
+# shellcheck source=lib/install-manifest.sh
+source "$KIT_DIR/lib/install-manifest.sh"
 
 link_item() {
   local src="$1"
@@ -54,20 +75,7 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     "$KIT_DIR/bin/claude-advisor-openrouter"
 fi
 
-# 1. Antigravity 主控全局规则
-link_item "$KIT_DIR/GEMINI.md" "$HOME/.gemini/config/GEMINI.md"
-
-# 2. Antigravity 内置 Claude 架构顾问 Skill
-link_item "$KIT_DIR/skills/claude-advisor" "$HOME/.gemini/config/skills/claude-advisor"
-
-# 3. Codex 全局规则与 OpenRouter 兜底 Profile（尊重自定义 CODEX_HOME）
-link_item "$KIT_DIR/CODEX.md" "${CODEX_HOME_DIR}/AGENTS.md"
-link_item "$KIT_DIR/codex/openrouter.config.toml" "${CODEX_HOME_DIR}/openrouter.config.toml"
-
-# 4. 安全包装命令（Codex 开发 / 推送前审查 / Claude OpenRouter 顾问兜底）
-link_item "$KIT_DIR/bin/codex-worker" "$HOME/.local/bin/codex-worker"
-link_item "$KIT_DIR/bin/codex-review" "$HOME/.local/bin/codex-review"
-link_item "$KIT_DIR/bin/claude-advisor-openrouter" "$HOME/.local/bin/claude-advisor-openrouter"
+ai_rules_kit_for_each_link link_item
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   echo ""

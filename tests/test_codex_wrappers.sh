@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 回归测试：校验 codex-worker / codex-review / claude-advisor-openrouter / install.sh
+# 回归测试：校验 codex-worker / codex-review / claude-advisor-openrouter / install.sh / uninstall.sh
 # 覆盖：参数透传、-- 注入防护、OpenRouter 固定端点与有限正数 Credit Limit 校验、
 # Codex CLI 最高优先级沙盒拒绝读取密钥与环境变量排除、Claude 全前缀 provider 隔离、
 # 官方 app-server 会话校验、CDPATH 与软链+.. 物理路径解析、自定义 CODEX_HOME 安装。
@@ -190,11 +190,13 @@ run_mock() {
 }
 
 # 1. 语法检查与 OpenRouter Profile 子进程环境变量排除检查
+bash -n "$ROOT_DIR/lib/install-manifest.sh"
 bash -n "$ROOT_DIR/lib/openrouter-guard.sh"
 bash -n "$ROOT_DIR/bin/codex-worker"
 bash -n "$ROOT_DIR/bin/codex-review"
 bash -n "$ROOT_DIR/bin/claude-advisor-openrouter"
 bash -n "$ROOT_DIR/install.sh"
+bash -n "$ROOT_DIR/uninstall.sh"
 
 grep -Fx -- '[shell_environment_policy]' "$ROOT_DIR/codex/openrouter.config.toml" >/dev/null
 grep -Fx -- 'exclude = ["OPENROUTER_API_KEY"]' "$ROOT_DIR/codex/openrouter.config.toml" >/dev/null
@@ -502,5 +504,127 @@ EOF
     assert_eq "real app-server blocks missing thread" "$rc" "2"
   )
 fi
+
+# 11. uninstall.sh 端到端回归测试（在隔离 FAKE_HOME 下验证移除、安全边界、物理路径解析、备份恢复与幂等性）
+FAKE_HOME="$TMP_DIR_REAL/fake-home"
+FAKE_CODEX_HOME="$TMP_DIR_REAL/fake-codex-home"
+mkdir -p "$FAKE_HOME/.config/ai-rules-kit" "$FAKE_HOME/.gemini/config/skills" "$FAKE_CODEX_HOME"
+printf 'sk-or-keep-me\n' > "$FAKE_HOME/.config/ai-rules-kit/openrouter.key"
+
+# 11.1 参数校验（--help 返回 0，未知参数返回 2）
+out="$(HOME="$FAKE_HOME" env -u CODEX_HOME "$ROOT_DIR/uninstall.sh" --help)"
+assert_contains "uninstall help mentions --restore-backup" "$out" "--restore-backup"
+
+set +e
+HOME="$FAKE_HOME" env -u CODEX_HOME "$ROOT_DIR/uninstall.sh" --unknown-flag >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "uninstall rejects unknown flag" "$rc" "2"
+
+# 11.2 预置原有文件与多份时间戳备份，安装后测试 --dry-run、默认卸载与 --restore-backup
+printf 'original-gemini-old\n' > "$FAKE_HOME/.gemini/config/GEMINI.md.bak.20260101_000000"
+printf 'original-gemini-latest\n' > "$FAKE_HOME/.gemini/config/GEMINI.md"
+mkdir -p "$FAKE_HOME/.gemini/config/skills/claude-advisor"
+printf 'old-skill\n' > "$FAKE_HOME/.gemini/config/skills/claude-advisor/SKILL.md"
+
+HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" CDPATH=. "$ROOT_DIR/install.sh" >/dev/null
+
+# 校验 7 个软链全部创建成功
+for expected_link in \
+  "$FAKE_HOME/.gemini/config/GEMINI.md" \
+  "$FAKE_HOME/.gemini/config/skills/claude-advisor" \
+  "$FAKE_CODEX_HOME/AGENTS.md" \
+  "$FAKE_CODEX_HOME/openrouter.config.toml" \
+  "$FAKE_HOME/.local/bin/codex-worker" \
+  "$FAKE_HOME/.local/bin/codex-review" \
+  "$FAKE_HOME/.local/bin/claude-advisor-openrouter"; do
+  if [[ ! -L "$expected_link" ]]; then
+    echo "FAIL [install created symlink]: missing symlink $expected_link" >&2
+    exit 1
+  fi
+done
+
+# 模拟通过仓库软链路径或相对路径指向本仓库的情况（替换 codex-worker 为经软链目录指向本仓库）
+ln -s "$ROOT_DIR" "$TMP_DIR_REAL/kit-alias"
+rm -- "$FAKE_HOME/.local/bin/codex-worker"
+ln -s "$TMP_DIR_REAL/kit-alias/bin/codex-worker" "$FAKE_HOME/.local/bin/codex-worker"
+
+# 11.3 --dry-run 不得删除任何软链
+out="$(HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" CDPATH=. "$ROOT_DIR/uninstall.sh" --dry-run)"
+assert_contains "uninstall dry-run previews removal of GEMINI.md" "$out" "[dry-run] 移除软链: $FAKE_HOME/.gemini/config/GEMINI.md"
+assert_contains "uninstall dry-run previews removal of aliased codex-worker" "$out" "[dry-run] 移除软链: $FAKE_HOME/.local/bin/codex-worker"
+assert_contains "uninstall dry-run mentions skill backup warning" "$out" "Antigravity 仍会扫描"
+if [[ ! -L "$FAKE_HOME/.gemini/config/GEMINI.md" ]]; then
+  echo "FAIL [uninstall dry-run preserved symlink]: GEMINI.md was removed" >&2
+  exit 1
+fi
+
+# 11.4 正式卸载：移除全部 7 个软链、保留历史备份与用户密钥文件
+out="$(HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" CDPATH=. "$ROOT_DIR/uninstall.sh")"
+assert_contains "uninstall summary removes 7 links" "$out" "移除 7 个软链，恢复 0 个备份，跳过 0 项"
+assert_contains "uninstall keeps user key file notice" "$out" "已保留用户密钥文件（未删除）: $FAKE_HOME/.config/ai-rules-kit/openrouter.key"
+assert_contains "uninstall notices skill backup" "$out" "claude-advisor.bak."
+for expected_link in \
+  "$FAKE_HOME/.gemini/config/GEMINI.md" \
+  "$FAKE_HOME/.gemini/config/skills/claude-advisor" \
+  "$FAKE_CODEX_HOME/AGENTS.md" \
+  "$FAKE_CODEX_HOME/openrouter.config.toml" \
+  "$FAKE_HOME/.local/bin/codex-worker" \
+  "$FAKE_HOME/.local/bin/codex-review" \
+  "$FAKE_HOME/.local/bin/claude-advisor-openrouter"; do
+  if [[ -e "$expected_link" || -L "$expected_link" ]]; then
+    echo "FAIL [uninstall removed symlink]: still exists $expected_link" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$FAKE_HOME/.config/ai-rules-kit/openrouter.key" ]]; then
+  echo "FAIL [uninstall preserved openrouter key]: key file deleted" >&2
+  exit 1
+fi
+
+# 11.5 幂等性：再次执行默认卸载全部跳过并退出 0
+out="$(HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$ROOT_DIR/uninstall.sh")"
+assert_contains "uninstall idempotent second run" "$out" "移除 0 个软链，恢复 0 个备份，跳过 7 项"
+
+# 11.6 目标不存在时，--dry-run --restore-backup 预览恢复最新备份，正式 --restore-backup 恢复原文件与原 skill 目录
+out="$(HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$ROOT_DIR/uninstall.sh" --dry-run --restore-backup)"
+assert_contains "uninstall dry-run restore previews GEMINI.md" "$out" "[dry-run] 恢复备份: $FAKE_HOME/.gemini/config/GEMINI.md.bak."
+assert_contains "uninstall dry-run restore count" "$out" "恢复 2 个备份"
+if [[ -e "$FAKE_HOME/.gemini/config/GEMINI.md" ]]; then
+  echo "FAIL [uninstall dry-run restore did not mutate]: GEMINI.md appeared" >&2
+  exit 1
+fi
+
+out="$(HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$ROOT_DIR/uninstall.sh" --restore-backup)"
+assert_contains "uninstall restore count" "$out" "恢复 2 个备份"
+assert_eq "uninstall restored latest GEMINI.md backup" "$(cat "$FAKE_HOME/.gemini/config/GEMINI.md")" "original-gemini-latest"
+assert_eq "uninstall restored skill directory backup" "$(cat "$FAKE_HOME/.gemini/config/skills/claude-advisor/SKILL.md")" "old-skill"
+
+# 11.7 安全边界：绝不删除用户自有文件、指向其他位置的软链或悬空外部软链，且 --restore-backup 不覆盖已有用户文件
+printf 'user-owned-agents\n' > "$FAKE_CODEX_HOME/AGENTS.md"
+printf 'backup-must-not-overwrite\n' > "$FAKE_CODEX_HOME/AGENTS.md.bak.20261128_120000"
+printf 'external-tool\n' > "$TMP_DIR_REAL/external-codex-review"
+ln -s "$TMP_DIR_REAL/external-codex-review" "$FAKE_HOME/.local/bin/codex-review"
+ln -s "$TMP_DIR_REAL/nonexistent-external-bin" "$FAKE_HOME/.local/bin/codex-worker"
+
+out="$(HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$ROOT_DIR/uninstall.sh" --restore-backup)"
+assert_contains "uninstall skips user file" "$out" "跳过（非本套件软链，未删除）: $FAKE_CODEX_HOME/AGENTS.md"
+assert_contains "uninstall skips external symlink" "$out" "跳过（软链指向其他位置）: $FAKE_HOME/.local/bin/codex-review"
+assert_contains "uninstall skips dangling external symlink" "$out" "跳过（软链指向其他位置，悬空软链）: $FAKE_HOME/.local/bin/codex-worker"
+assert_eq "uninstall did not overwrite user AGENTS.md" "$(cat "$FAKE_CODEX_HOME/AGENTS.md")" "user-owned-agents"
+if [[ ! -L "$FAKE_HOME/.local/bin/codex-review" ]]; then
+  echo "FAIL [uninstall preserved external symlink]: codex-review removed" >&2
+  exit 1
+fi
+if [[ ! -L "$FAKE_HOME/.local/bin/codex-worker" ]]; then
+  echo "FAIL [uninstall preserved dangling external symlink]: codex-worker removed" >&2
+  exit 1
+fi
+
+# 11.8 干净空目录（无备份、无密钥文件）直接卸载不报错且幂等
+EMPTY_HOME="$TMP_DIR_REAL/empty-home"
+mkdir -p "$EMPTY_HOME"
+out="$(HOME="$EMPTY_HOME" env -u CODEX_HOME "$ROOT_DIR/uninstall.sh")"
+assert_contains "uninstall clean empty home skips 7 items" "$out" "移除 0 个软链，恢复 0 个备份，跳过 7 项"
 
 echo "ALL TESTS PASSED"
