@@ -108,7 +108,8 @@ is_kit_symlink() {
 }
 
 find_latest_backup() {
-  local dst="$1"
+  local src="$1"
+  local dst="$2"
   local latest=""
   local candidate
   local nullglob_was_set=0
@@ -121,6 +122,9 @@ find_latest_backup() {
 
   for candidate in "${dst}.bak."[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]; do
     if [[ -e "$candidate" || -L "$candidate" ]]; then
+      if is_kit_symlink "$src" "$candidate"; then
+        continue
+      fi
       latest="$candidate"
     fi
   done
@@ -135,7 +139,9 @@ find_latest_backup() {
 }
 
 collect_backups_for_notice() {
-  local dst="$1"
+  local src="$1"
+  local dst="$2"
+  local excluded_backup="${3:-}"
   local candidate
   local nullglob_was_set=0
 
@@ -146,10 +152,18 @@ collect_backups_for_notice() {
   fi
 
   for candidate in "${dst}.bak."[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]; do
+    if [[ -n "$excluded_backup" && "$candidate" == "$excluded_backup" ]]; then
+      continue
+    fi
     if [[ -e "$candidate" || -L "$candidate" ]]; then
-      FOUND_BACKUPS+=("$candidate")
+      if [[ "$RESTORE_BACKUP" -ne 1 ]]; then
+        FOUND_BACKUPS+=("$candidate")
+        if ! is_kit_symlink "$src" "$candidate"; then
+          RESTORABLE_BACKUP_COUNT=$((RESTORABLE_BACKUP_COUNT + 1))
+        fi
+      fi
       if [[ "$dst" == "$HOME/.gemini/config/skills/claude-advisor" ]]; then
-        FOUND_SKILL_BACKUP=1
+        REMAINING_SKILL_BACKUPS+=("$candidate")
       fi
     fi
   done
@@ -169,36 +183,34 @@ REMOVED_COUNT=0
 RESTORED_COUNT=0
 SKIPPED_COUNT=0
 FOUND_BACKUPS=()
-FOUND_SKILL_BACKUP=0
+RESTORABLE_BACKUP_COUNT=0
+REMAINING_SKILL_BACKUPS=()
 
 maybe_restore_backup() {
-  local dst="$1"
-  local latest_backup
+  local src="$1"
+  local dst="$2"
+  local latest_backup=""
+  local restored_backup=""
 
-  if [[ "$RESTORE_BACKUP" -ne 1 ]]; then
-    collect_backups_for_notice "$dst"
-    return 0
+  if [[ "$RESTORE_BACKUP" -eq 1 ]]; then
+    latest_backup="$(find_latest_backup "$src" "$dst")"
+    if [[ -n "$latest_backup" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "[dry-run] 恢复备份: $latest_backup -> $dst"
+        RESTORED_COUNT=$((RESTORED_COUNT + 1))
+        restored_backup="$latest_backup"
+      elif [[ -e "$dst" || -L "$dst" ]]; then
+        echo "跳过恢复（目标已存在）: $dst"
+      else
+        mv -- "$latest_backup" "$dst"
+        echo "已恢复备份: $latest_backup -> $dst"
+        RESTORED_COUNT=$((RESTORED_COUNT + 1))
+        restored_backup="$latest_backup"
+      fi
+    fi
   fi
 
-  latest_backup="$(find_latest_backup "$dst")"
-  if [[ -z "$latest_backup" ]]; then
-    return 0
-  fi
-
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] 恢复备份: $latest_backup -> $dst"
-    RESTORED_COUNT=$((RESTORED_COUNT + 1))
-    return 0
-  fi
-
-  if [[ -e "$dst" || -L "$dst" ]]; then
-    echo "跳过恢复（目标已存在）: $dst"
-    return 0
-  fi
-
-  mv -- "$latest_backup" "$dst"
-  echo "已恢复备份: $latest_backup -> $dst"
-  RESTORED_COUNT=$((RESTORED_COUNT + 1))
+  collect_backups_for_notice "$src" "$dst" "$restored_backup"
 }
 
 unlink_item() {
@@ -208,7 +220,7 @@ unlink_item() {
   if [[ ! -e "$dst" && ! -L "$dst" ]]; then
     echo "不存在，跳过: $dst"
     SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
-    maybe_restore_backup "$dst"
+    maybe_restore_backup "$src" "$dst"
     return 0
   fi
 
@@ -223,7 +235,7 @@ unlink_item() {
         echo "已移除软链: $dst -> $current_target"
       fi
       REMOVED_COUNT=$((REMOVED_COUNT + 1))
-      maybe_restore_backup "$dst"
+      maybe_restore_backup "$src" "$dst"
       return 0
     fi
 
@@ -233,11 +245,13 @@ unlink_item() {
       echo "跳过（软链指向其他位置）: $dst -> $current_target"
     fi
     SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    collect_backups_for_notice "$src" "$dst"
     return 0
   fi
 
   echo "跳过（非本套件软链，未删除）: $dst"
   SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+  collect_backups_for_notice "$src" "$dst"
 }
 
 ai_rules_kit_for_each_link unlink_item
@@ -255,10 +269,22 @@ if [[ ${#FOUND_BACKUPS[@]} -gt 0 ]]; then
   for b in "${FOUND_BACKUPS[@]}"; do
     echo "  - $b"
   done
-  echo "如需恢复最新备份，可运行: $0 --restore-backup"
-  if [[ "$FOUND_SKILL_BACKUP" -eq 1 ]]; then
-    echo "注意: Antigravity 仍会扫描 ~/.gemini/config/skills/ 下的备份目录；如需彻底停用 claude-advisor Skill，请手动移除或移走对应 .bak 备份。"
+  if [[ "$RESTORABLE_BACKUP_COUNT" -gt 0 ]]; then
+    echo "如需恢复安装前的最新原文件备份，可运行: $0 --restore-backup"
+  else
+    echo "注: 以上历史备份均指向当前仓库，--restore-backup 会自动跳过；如需彻底清理请手动移除。"
   fi
+fi
+
+if [[ ${#REMAINING_SKILL_BACKUPS[@]} -gt 0 ]]; then
+  if [[ ${#FOUND_BACKUPS[@]} -eq 0 ]]; then
+    echo ""
+    echo "提示: 检测到残留的 Claude Skill 历史备份："
+    for b in "${REMAINING_SKILL_BACKUPS[@]}"; do
+      echo "  - $b"
+    done
+  fi
+  echo "注意: Antigravity 仍会扫描 ~/.gemini/config/skills/ 下的备份目录；如需彻底停用 claude-advisor Skill，请手动移除或移走对应 .bak 备份。"
 fi
 
 KEY_FILE="${OPENROUTER_API_KEY_FILE:-$HOME/.config/ai-rules-kit/openrouter.key}"

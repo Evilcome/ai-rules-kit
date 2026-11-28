@@ -627,4 +627,36 @@ mkdir -p "$EMPTY_HOME"
 out="$(HOME="$EMPTY_HOME" env -u CODEX_HOME "$ROOT_DIR/uninstall.sh")"
 assert_contains "uninstall clean empty home skips 7 items" "$out" "移除 0 个软链，恢复 0 个备份，跳过 7 项"
 
+# 11.9 回归：--restore-backup 绝不恢复指向当前仓库的旧软链备份，优先回退到真实用户备份，并持续提醒残留 skill 备份
+KIT_BAK_HOME="$TMP_DIR_REAL/kit-bak-home"
+KIT_BAK_CODEX="$TMP_DIR_REAL/kit-bak-codex"
+mkdir -p "$KIT_BAK_HOME/.gemini/config/skills" "$KIT_BAK_HOME/.local/bin" "$KIT_BAK_CODEX"
+HOME="$KIT_BAK_HOME" CODEX_HOME="$KIT_BAK_CODEX" "$ROOT_DIR/install.sh" >/dev/null
+
+# 构造：GEMINI.md 同时有早期真实用户备份 + 较晚指向当前仓库（经软链别名）的旧软链备份
+printf 'real-user-gemini\n' > "$KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20260101_000000"
+ln -s "$TMP_DIR_REAL/kit-alias/GEMINI.md" "$KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20261124_161840"
+# 构造：claude-advisor 与 codex-worker 仅有指向当前仓库的旧软链备份
+ln -s "$TMP_DIR_REAL/kit-alias/skills/claude-advisor" "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
+ln -s "$TMP_DIR_REAL/kit-alias/bin/codex-worker" "$KIT_BAK_HOME/.local/bin/codex-worker.bak.20261124_161840"
+
+out="$(HOME="$KIT_BAK_HOME" CODEX_HOME="$KIT_BAK_CODEX" "$ROOT_DIR/uninstall.sh" --dry-run --restore-backup)"
+assert_contains "restore dry-run skips same-kit backup and picks user backup" "$out" "[dry-run] 恢复备份: $KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20260101_000000 -> $KIT_BAK_HOME/.gemini/config/GEMINI.md"
+assert_contains "restore dry-run count excludes same-kit backups" "$out" "计划移除 7 个软链，恢复 1 个备份，跳过 0 项"
+assert_contains "restore dry-run warns remaining skill backup" "$out" "Antigravity 仍会扫描"
+
+out="$(HOME="$KIT_BAK_HOME" CODEX_HOME="$KIT_BAK_CODEX" "$ROOT_DIR/uninstall.sh" --restore-backup)"
+assert_contains "restore execution count excludes same-kit backups" "$out" "移除 7 个软链，恢复 1 个备份，跳过 0 项"
+assert_contains "restore execution still warns remaining skill backup" "$out" "Antigravity 仍会扫描"
+assert_contains "restore execution lists remaining skill backup path" "$out" "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
+assert_eq "restore picked real user GEMINI.md instead of same-kit symlink" "$(cat "$KIT_BAK_HOME/.gemini/config/GEMINI.md")" "real-user-gemini"
+if [[ -e "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor" || -L "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor" ]]; then
+  echo "FAIL [restore must not re-enable same-kit skill backup]: claude-advisor restored" >&2
+  exit 1
+fi
+if [[ -e "$KIT_BAK_HOME/.local/bin/codex-worker" || -L "$KIT_BAK_HOME/.local/bin/codex-worker" ]]; then
+  echo "FAIL [restore must not re-enable same-kit worker backup]: codex-worker restored" >&2
+  exit 1
+fi
+
 echo "ALL TESTS PASSED"
