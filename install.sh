@@ -57,10 +57,16 @@ link_item() {
       echo "已存在相同链接，跳过: $dst"
       return 0
     fi
-    mv "$dst" "${dst}.bak.${TIMESTAMP}"
+    if ai_rules_kit_is_kit_symlink "$src" "$dst"; then
+      rm -- "$dst"
+      ln -s "$src" "$dst"
+      echo "已更新同仓链接: $dst -> $src"
+      return 0
+    fi
+    mv -- "$dst" "${dst}.bak.${TIMESTAMP}"
     echo "已备份旧链接: ${dst}.bak.${TIMESTAMP}"
   elif [[ -e "$dst" ]]; then
-    mv "$dst" "${dst}.bak.${TIMESTAMP}"
+    mv -- "$dst" "${dst}.bak.${TIMESTAMP}"
     echo "已备份原文件: ${dst}.bak.${TIMESTAMP}"
   fi
 

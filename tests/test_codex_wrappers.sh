@@ -627,7 +627,7 @@ mkdir -p "$EMPTY_HOME"
 out="$(HOME="$EMPTY_HOME" env -u CODEX_HOME "$ROOT_DIR/uninstall.sh")"
 assert_contains "uninstall clean empty home skips 7 items" "$out" "移除 0 个软链，恢复 0 个备份，跳过 7 项"
 
-# 11.9 回归：--restore-backup 绝不恢复指向当前仓库的旧软链备份，优先回退到真实用户备份，并持续提醒残留 skill 备份
+# 11.9 回归：彻底清理指向当前仓库的旧 .bak 软链（含 GEMINI.md / AGENTS.md / skill / bin），优先恢复真实用户备份且不残留本仓 skill 备份
 KIT_BAK_HOME="$TMP_DIR_REAL/kit-bak-home"
 KIT_BAK_CODEX="$TMP_DIR_REAL/kit-bak-codex"
 mkdir -p "$KIT_BAK_HOME/.gemini/config/skills" "$KIT_BAK_HOME/.local/bin" "$KIT_BAK_CODEX"
@@ -636,27 +636,141 @@ HOME="$KIT_BAK_HOME" CODEX_HOME="$KIT_BAK_CODEX" "$ROOT_DIR/install.sh" >/dev/nu
 # 构造：GEMINI.md 同时有早期真实用户备份 + 较晚指向当前仓库（经软链别名）的旧软链备份
 printf 'real-user-gemini\n' > "$KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20260101_000000"
 ln -s "$TMP_DIR_REAL/kit-alias/GEMINI.md" "$KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20261124_161840"
-# 构造：claude-advisor 与 codex-worker 仅有指向当前仓库的旧软链备份
+# 构造：AGENTS.md、claude-advisor 与 codex-worker 仅有指向当前仓库的旧软链备份
+ln -s "$TMP_DIR_REAL/kit-alias/CODEX.md" "$KIT_BAK_CODEX/AGENTS.md.bak.20261124_161840"
 ln -s "$TMP_DIR_REAL/kit-alias/skills/claude-advisor" "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
 ln -s "$TMP_DIR_REAL/kit-alias/bin/codex-worker" "$KIT_BAK_HOME/.local/bin/codex-worker.bak.20261124_161840"
 
 out="$(HOME="$KIT_BAK_HOME" CODEX_HOME="$KIT_BAK_CODEX" "$ROOT_DIR/uninstall.sh" --dry-run --restore-backup)"
+assert_contains "restore dry-run removes same-kit GEMINI backup" "$out" "[dry-run] 移除同仓备份软链: $KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20261124_161840"
+assert_contains "restore dry-run removes same-kit AGENTS backup" "$out" "[dry-run] 移除同仓备份软链: $KIT_BAK_CODEX/AGENTS.md.bak.20261124_161840"
+assert_contains "restore dry-run removes same-kit skill backup" "$out" "[dry-run] 移除同仓备份软链: $KIT_BAK_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
 assert_contains "restore dry-run skips same-kit backup and picks user backup" "$out" "[dry-run] 恢复备份: $KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20260101_000000 -> $KIT_BAK_HOME/.gemini/config/GEMINI.md"
-assert_contains "restore dry-run count excludes same-kit backups" "$out" "计划移除 7 个软链，恢复 1 个备份，跳过 0 项"
-assert_contains "restore dry-run warns remaining skill backup" "$out" "Antigravity 仍会扫描"
+assert_contains "restore dry-run count includes cleaned same-kit backups without double counting" "$out" "计划移除 11 个软链，恢复 1 个备份，跳过 0 项"
+if printf '%s\n' "$out" | grep -F -- "Antigravity 仍会扫描" >/dev/null; then
+  echo "FAIL [restore dry-run should not warn when only same-kit skill backup exists]: unexpected warning" >&2
+  exit 1
+fi
 
 out="$(HOME="$KIT_BAK_HOME" CODEX_HOME="$KIT_BAK_CODEX" "$ROOT_DIR/uninstall.sh" --restore-backup)"
-assert_contains "restore execution count excludes same-kit backups" "$out" "移除 7 个软链，恢复 1 个备份，跳过 0 项"
-assert_contains "restore execution still warns remaining skill backup" "$out" "Antigravity 仍会扫描"
-assert_contains "restore execution lists remaining skill backup path" "$out" "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
+assert_contains "restore execution count includes cleaned same-kit backups" "$out" "移除 11 个软链，恢复 1 个备份，跳过 0 项"
 assert_eq "restore picked real user GEMINI.md instead of same-kit symlink" "$(cat "$KIT_BAK_HOME/.gemini/config/GEMINI.md")" "real-user-gemini"
-if [[ -e "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor" || -L "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor" ]]; then
-  echo "FAIL [restore must not re-enable same-kit skill backup]: claude-advisor restored" >&2
+for removed_path in \
+  "$KIT_BAK_HOME/.gemini/config/GEMINI.md.bak.20261124_161840" \
+  "$KIT_BAK_CODEX/AGENTS.md" \
+  "$KIT_BAK_CODEX/AGENTS.md.bak.20261124_161840" \
+  "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor" \
+  "$KIT_BAK_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840" \
+  "$KIT_BAK_HOME/.local/bin/codex-worker" \
+  "$KIT_BAK_HOME/.local/bin/codex-worker.bak.20261124_161840"; do
+  if [[ -e "$removed_path" || -L "$removed_path" ]]; then
+    echo "FAIL [uninstall must remove same-kit symlink and backup]: still exists $removed_path" >&2
+    exit 1
+  fi
+done
+
+# 11.10 回归：彻底清理全局 skill 目录中由本仓安装的额外/历史更名/悬空软链，同时保护外部与用户自有 skill 及防 .. 穿越误删
+SKILL_HOME="$TMP_DIR_REAL/skill-sweep-home"
+SKILL_CODEX="$TMP_DIR_REAL/skill-sweep-codex"
+mkdir -p "$SKILL_HOME/.gemini/config/skills/user-own-skill" \
+         "$SKILL_CODEX/skills" \
+         "$TMP_DIR_REAL/external-skill"
+printf 'user skill\n' > "$SKILL_HOME/.gemini/config/skills/user-own-skill/SKILL.md"
+printf 'ext skill\n' > "$TMP_DIR_REAL/external-skill/SKILL.md"
+# 本仓历史已删除 skill 的悬空软链（经软链别名）、非标准备份名软链、以及 Codex skills 目录中的本仓软链
+ln -s "$TMP_DIR_REAL/kit-alias/skills/old-removed-skill" "$SKILL_HOME/.gemini/config/skills/old-removed-skill"
+ln -s "$ROOT_DIR/skills/claude-advisor" "$SKILL_HOME/.gemini/config/skills/claude-advisor.legacy"
+ln -s "$TMP_DIR_REAL/kit-alias/skills/claude-advisor" "$SKILL_CODEX/skills/claude-advisor"
+# 外部 skill 软链与含 .. 穿越的悬空软链（绝不可误删）
+ln -s "$TMP_DIR_REAL/external-skill" "$SKILL_HOME/.gemini/config/skills/external-skill"
+ln -s "$ROOT_DIR/skills/missing-dir/../../outside-file" "$SKILL_HOME/.gemini/config/skills/traversal-link"
+# 备用全局规则路径同仓软链 + 孤立的同仓 bin 备份软链（目标主软链已提前删除）
+ln -s "$TMP_DIR_REAL/kit-alias/GEMINI.md" "$SKILL_HOME/.gemini/GEMINI.md"
+ln -s "$TMP_DIR_REAL/kit-alias/CODEX.md" "$SKILL_CODEX/CODEX.md"
+mkdir -p "$SKILL_HOME/.local/bin"
+ln -s "$TMP_DIR_REAL/kit-alias/bin/codex-review" "$SKILL_HOME/.local/bin/codex-review.bak.20261124_161840"
+
+out="$(HOME="$SKILL_HOME" CODEX_HOME="$SKILL_CODEX" "$ROOT_DIR/uninstall.sh" --dry-run)"
+assert_contains "sweep dry-run removes dangling old kit skill" "$out" "[dry-run] 移除本仓 Skill 软链: $SKILL_HOME/.gemini/config/skills/old-removed-skill"
+assert_contains "sweep dry-run removes legacy kit skill link" "$out" "[dry-run] 移除本仓 Skill 软链: $SKILL_HOME/.gemini/config/skills/claude-advisor.legacy"
+assert_contains "sweep dry-run removes codex kit skill link" "$out" "[dry-run] 移除本仓 Skill 软链: $SKILL_CODEX/skills/claude-advisor"
+assert_contains "sweep dry-run removes orphan bin backup" "$out" "[dry-run] 移除同仓备份软链: $SKILL_HOME/.local/bin/codex-review.bak.20261124_161840"
+assert_contains "sweep dry-run total count" "$out" "计划移除 6 个软链，恢复 0 个备份，跳过 7 项"
+
+out="$(HOME="$SKILL_HOME" CODEX_HOME="$SKILL_CODEX" "$ROOT_DIR/uninstall.sh")"
+assert_contains "sweep execution total count" "$out" "移除 6 个软链，恢复 0 个备份，跳过 7 项"
+for removed_path in \
+  "$SKILL_HOME/.gemini/config/skills/old-removed-skill" \
+  "$SKILL_HOME/.gemini/config/skills/claude-advisor.legacy" \
+  "$SKILL_CODEX/skills/claude-advisor" \
+  "$SKILL_HOME/.gemini/GEMINI.md" \
+  "$SKILL_CODEX/CODEX.md" \
+  "$SKILL_HOME/.local/bin/codex-review.bak.20261124_161840"; do
+  if [[ -e "$removed_path" || -L "$removed_path" ]]; then
+    echo "FAIL [sweep must remove kit symlink]: still exists $removed_path" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$SKILL_HOME/.gemini/config/skills/user-own-skill/SKILL.md" ]]; then
+  echo "FAIL [sweep preserved user skill dir]: user-own-skill removed" >&2
   exit 1
 fi
-if [[ -e "$KIT_BAK_HOME/.local/bin/codex-worker" || -L "$KIT_BAK_HOME/.local/bin/codex-worker" ]]; then
-  echo "FAIL [restore must not re-enable same-kit worker backup]: codex-worker restored" >&2
+if [[ ! -L "$SKILL_HOME/.gemini/config/skills/external-skill" ]]; then
+  echo "FAIL [sweep preserved external skill symlink]: external-skill removed" >&2
   exit 1
 fi
+if [[ ! -L "$SKILL_HOME/.gemini/config/skills/traversal-link" ]]; then
+  echo "FAIL [sweep preserved traversal dangling symlink]: traversal-link removed" >&2
+  exit 1
+fi
+
+# 11.11 回归：install.sh 面对指向同一仓库物理文件的别名软链时原地更新，不再生成冗余同仓 .bak 备份
+REINSTALL_HOME="$TMP_DIR_REAL/reinstall-home"
+REINSTALL_CODEX="$TMP_DIR_REAL/reinstall-codex"
+mkdir -p "$REINSTALL_HOME/.gemini/config/skills" "$REINSTALL_CODEX"
+ln -s "$TMP_DIR_REAL/kit-alias/GEMINI.md" "$REINSTALL_HOME/.gemini/config/GEMINI.md"
+ln -s "$TMP_DIR_REAL/kit-alias/skills/claude-advisor" "$REINSTALL_HOME/.gemini/config/skills/claude-advisor"
+ln -s "$TMP_DIR_REAL/kit-alias/CODEX.md" "$REINSTALL_CODEX/AGENTS.md"
+
+out="$(HOME="$REINSTALL_HOME" CODEX_HOME="$REINSTALL_CODEX" "$ROOT_DIR/install.sh")"
+assert_contains "install updates aliased same-kit GEMINI.md in place" "$out" "已更新同仓链接: $REINSTALL_HOME/.gemini/config/GEMINI.md -> $ROOT_DIR/GEMINI.md"
+assert_eq "install updated GEMINI.md target to physical path" "$(readlink "$REINSTALL_HOME/.gemini/config/GEMINI.md")" "$ROOT_DIR/GEMINI.md"
+if ls "$REINSTALL_HOME/.gemini/config/GEMINI.md.bak."* >/dev/null 2>&1 || \
+   ls "$REINSTALL_HOME/.gemini/config/skills/claude-advisor.bak."* >/dev/null 2>&1 || \
+   ls "$REINSTALL_CODEX/AGENTS.md.bak."* >/dev/null 2>&1; then
+  echo "FAIL [install must not create .bak for same-kit alias symlink]: unexpected .bak found" >&2
+  exit 1
+fi
+
+# 11.12 回归：链式同仓备份软链（bak -> 主软链 -> 本仓）与指向本仓其他文件的历史备份，在 --dry-run 与正式执行下均一致移除且不恢复成自环或误恢复本仓规则
+CHAIN_HOME="$TMP_DIR_REAL/chain-home"
+CHAIN_CODEX="$TMP_DIR_REAL/chain-codex"
+mkdir -p "$CHAIN_HOME/.gemini/config/skills" "$CHAIN_CODEX"
+HOME="$CHAIN_HOME" CODEX_HOME="$CHAIN_CODEX" "$ROOT_DIR/install.sh" >/dev/null
+# 链式备份与链式额外 skill 软链：指向同目录主软链 claude-advisor
+ln -s "claude-advisor" "$CHAIN_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
+ln -s "claude-advisor" "$CHAIN_HOME/.gemini/config/skills/claude-advisor.legacy"
+# 指向本仓其他文件（GEMINI.md）的 AGENTS.md 历史备份
+ln -s "$ROOT_DIR/GEMINI.md" "$CHAIN_CODEX/AGENTS.md.bak.20261124_161840"
+
+out="$(HOME="$CHAIN_HOME" CODEX_HOME="$CHAIN_CODEX" "$ROOT_DIR/uninstall.sh" --dry-run --restore-backup)"
+assert_contains "chain dry-run removes chained skill bak" "$out" "[dry-run] 移除同仓备份软链: $CHAIN_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840"
+assert_contains "chain dry-run removes chained skill legacy" "$out" "[dry-run] 移除本仓 Skill 软链: $CHAIN_HOME/.gemini/config/skills/claude-advisor.legacy"
+assert_contains "chain dry-run removes cross-file same-repo bak" "$out" "[dry-run] 移除同仓备份软链: $CHAIN_CODEX/AGENTS.md.bak.20261124_161840"
+assert_contains "chain dry-run summary matches execution" "$out" "计划移除 10 个软链，恢复 0 个备份，跳过 0 项"
+
+out="$(HOME="$CHAIN_HOME" CODEX_HOME="$CHAIN_CODEX" "$ROOT_DIR/uninstall.sh" --restore-backup)"
+assert_contains "chain execution summary matches dry-run" "$out" "移除 10 个软链，恢复 0 个备份，跳过 0 项"
+for removed_path in \
+  "$CHAIN_HOME/.gemini/config/skills/claude-advisor" \
+  "$CHAIN_HOME/.gemini/config/skills/claude-advisor.bak.20261124_161840" \
+  "$CHAIN_HOME/.gemini/config/skills/claude-advisor.legacy" \
+  "$CHAIN_CODEX/AGENTS.md" \
+  "$CHAIN_CODEX/AGENTS.md.bak.20261124_161840"; do
+  if [[ -e "$removed_path" || -L "$removed_path" ]]; then
+    echo "FAIL [chain uninstall must remove link without self-loop or cross-file restore]: still exists $removed_path" >&2
+    exit 1
+  fi
+done
 
 echo "ALL TESTS PASSED"

@@ -103,10 +103,10 @@ codex login
 
 ```bash
 ./uninstall.sh --dry-run         # 先预览将要移除的软链
-./uninstall.sh                   # 移除指向当前仓库的软链（保留用户自有文件与历史备份）
-./uninstall.sh --restore-backup  # 移除软链并恢复 install.sh 生成的最新 .bak 备份
+./uninstall.sh                   # 移除指向当前仓库的软链与同仓 .bak 软链（保留用户自有文件与原文件备份）
+./uninstall.sh --restore-backup  # 移除软链并恢复 install.sh 生成的最新用户原文件 .bak 备份
 ```
 
 说明：
-* 脚本仅移除指向当前 `ai-rules-kit` 仓库的软链，绝不删除用户自有文件或指向其他位置的软链；同样尊重 `CODEX_HOME` 环境变量。
-* 不会删除用户手工创建的密钥文件（`~/.config/ai-rules-kit/openrouter.key`）与 `~/.zshrc` 中的 `PATH` 配置；若存在 `~/.gemini/config/skills/claude-advisor.bak.*` 备份，脚本会提示手动移除或移走，避免 Antigravity 继续扫描加载其中的 Skill。
+* 脚本会移除全部指向当前 `ai-rules-kit` 仓库的软链——包括全局规则（`~/.gemini/config/GEMINI.md`、`${CODEX_HOME:-~/.codex}/AGENTS.md`）、本仓安装的全部 Skill 软链（含 `~/.gemini/config/skills/` 与 `${CODEX_HOME:-~/.codex}/skills/` 下指向本仓 `skills/` 的软链与悬空软链）、命令脚本以及指向本仓的 `.bak.*` 历史备份软链；绝不删除用户自有文件、安装前的真实用户备份或指向其他位置的软链，同样尊重 `CODEX_HOME` 环境变量。
+* 不会删除用户手工创建的密钥文件（`~/.config/ai-rules-kit/openrouter.key`）与 `~/.zshrc` 中的 `PATH` 配置；若存在安装前保留的**用户自有** Skill 备份目录（非指向本仓的软链），脚本会保留并提示手动移除或移走，避免 Antigravity 继续扫描加载旧 Skill。
